@@ -2866,6 +2866,30 @@ public class ManagerRepository {
                        ch.period_known,
                        FALSE          AS is_current_role_without_record,
                        /*
+                         WHERE THE EMPLOYMENT CAME FROM, carried so a caller can tell a
+                         contributor's own account of a job from a record something else wrote.
+
+                         The picker does not filter on it today and must not start doing so
+                         casually: 'import' is the manager record's own employment and is exactly
+                         what somebody rating their current boss needs to pick. It is selected
+                         because an employment nobody has confirmed should be distinguishable
+                         from one a person stood behind, and a payload that omits the column
+                         cannot make that distinction at all.
+                       */
+                       ch.source,
+                       /*
+                         WHERE THE JOB WAS, so a role card can say it.
+
+                         The employment's OWN declaration only. No inheritance from the manager
+                         record: V109's rule is that only a CURRENT role inherits, because the
+                         manager's present-day location is not evidence about where a job was held
+                         years ago. A historical role with no location of its own keeps it unknown
+                         and the card simply omits the line.
+                       */
+                       ch.declared_country AS loc_country,
+                       ch.declared_state   AS loc_state,
+                       ch.declared_city    AS loc_city,
+                       /*
                          THE EMPLOYER'S OWN LOGO IDENTITY, so a selection screen can draw the
                          company rather than the first letter of its name. Guessing a domain from
                          the name is what makes a wrong logo look like a working one, so the three
@@ -2889,6 +2913,16 @@ public class ManagerRepository {
                        NULL::DATE     AS end_date,
                        FALSE          AS period_known,
                        TRUE           AS is_current_role_without_record,
+                       -- Position matters: UNION ALL matches columns by ORDER, not by name, so
+                       -- this sits where ch.source sits above. 'import' is what
+                       -- materialiseManagerRecordEmployment writes when it turns this same
+                       -- assertion into a row, so the two agree before and after materialisation.
+                       'import'       AS source,
+                       -- The manager record's own location. This row IS that record's assertion
+                       -- about the job they hold now, so its location is the right one to show.
+                       m.country      AS loc_country,
+                       m.state        AS loc_state,
+                       m.city         AS loc_city,
                        mc.domain              AS company_domain,
                        COALESCE(m.company_logo_url, mc.logo_url) AS company_logo_url,
                        mc.brandfetch_icon_url AS company_brandfetch_icon_url

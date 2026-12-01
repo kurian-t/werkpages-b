@@ -439,6 +439,7 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("getManagers",           managersHandler::handleGetManagers);
                         routerFactory.addHandlerByOperationId("searchManagers",        managersHandler::handleSearchManagers);
                         routerFactory.addHandlerByOperationId("identifyManager",      managersHandler::handleIdentifyManager);
+                        routerFactory.addHandlerByOperationId("getSelectableEmployments", managersHandler::handleSelectableEmployments);
                         routerFactory.addHandlerByOperationId("rateWithRole",         managersHandler::handleRateWithRole);
                         routerFactory.addHandlerByOperationId("autosaveRoleClaim",    managersHandler::handleAutosaveRoleClaim);
                         routerFactory.addHandlerByOperationId("getManagerById",        managersHandler::handleGetManagerById);

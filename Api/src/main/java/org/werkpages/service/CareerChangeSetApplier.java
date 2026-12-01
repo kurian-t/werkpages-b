@@ -39,6 +39,12 @@ import java.util.UUID;
 public final class CareerChangeSetApplier {
 
     private final EditRepository editRepo;
+    /*
+      Built here rather than injected, for the reason the applier itself is: it is stateless, it
+      takes its connection per call, and both callers already construct one of their own. An
+      injected copy would mean two constructors to keep in step for no behaviour.
+    */
+    private final LocationStatsProjector locationStats = new LocationStatsProjector();
 
     public CareerChangeSetApplier(EditRepository editRepo) {
         this.editRepo = editRepo;
@@ -239,6 +245,7 @@ public final class CareerChangeSetApplier {
         long roleId = p.getLong("role_id");
         // -1 means "ambiguous, left alone"; see syncRatingTitleSnapshots.
         final int[] snapshotsMoved = { 0 };
+        final int[] placesMoved = { 0 };
         List<String> sets = new ArrayList<>();
         List<Object> args = new ArrayList<>();
         args.add(roleId);                       // $1 is always the id
@@ -321,6 +328,9 @@ public final class CareerChangeSetApplier {
             .compose(v -> changes(p, "title")
                 ? syncManagerHeadline(tx, p, roleId)
                 : Future.<Void>succeededFuture())
+            .compose(v -> changes(p, "location")
+                ? syncRatingPlaces(tx, roleId).map(n -> { placesMoved[0] = n; return null; })
+                : Future.<Void>succeededFuture())
             .compose(v -> newStatus == null
                 ? Future.<Void>succeededFuture()
                 : recordStatusEvent(tx, roleId, p.getString("was_employment_status"), newStatus,
@@ -328,7 +338,8 @@ public final class CareerChangeSetApplier {
                                     proposedBy))
             .map(v -> new JsonObject()
                 .put("intent", "correct").put("roleId", roleId).put("changed", changed)
-                .put("ratingTitlesUpdated", snapshotsMoved[0]));
+                .put("ratingTitlesUpdated", snapshotsMoved[0])
+                .put("ratingPlacesUpdated", placesMoved[0]));
     }
 
     /**
@@ -804,6 +815,83 @@ public final class CareerChangeSetApplier {
                         """)
                     .execute(Tuple.of(roleId, wasTitle, nowTitle))
                     .map(u -> u.rowCount());
+            });
+    }
+
+    /**
+     * Carry a corrected PLACE across to the ratings that took their place from this role.
+     *
+     * <h2>Why a correction has to travel at all</h2>
+     *
+     * <p>A rating against an employment we hold does not ask where the job was: the role already
+     * says, so the rating is filed under the role's declared location when it is written (see
+     * {@code RoleAwareSubmissionService.insertRatingAndCharge}). That makes the role the single
+     * answer to the question - which is the point - and it also means a wrong answer is wrong in
+     * two places. Correcting only the employment would leave every opinion formed in that job
+     * still counted under a city the job was never in, which is worse than not knowing: a filter
+     * would keep returning them.
+     *
+     * <h2>Only the ratings that inherited it</h2>
+     *
+     * <p>Matched through the claim, never by the title and employer text the way
+     * {@link #syncRatingTitleSnapshots} has to be. A rating with no claim is a legacy one whose
+     * contributor was asked for a location and answered, and that answer is their own account of
+     * where they worked. Rewriting it from an employment record would overwrite somebody's
+     * statement with an inference, and the text match cannot even tell the two apart.
+     *
+     * <h2>The read model moves with it</h2>
+     *
+     * <p>{@code company_stats_live}'s location scopes are keyed on the rating's declared country,
+     * state and city, so moving the rating without moving the projection leaves the old scope
+     * counting it and the new one not. Each one is read before the write and resynced after, which
+     * is the same subtract-then-add {@link LocationStatsProjector#resyncManagerReview} exists for:
+     * the two states need not share a single scope, so there is no difference to apply.
+     *
+     * <p>Per rating rather than in one statement, because the projection is per contribution and
+     * a bulk UPDATE would leave nothing to read the previous state from. A role carries a handful
+     * of ratings, not thousands.
+     *
+     * <p>A held, deleted, weighted or company-less rating resyncs to nothing in both directions,
+     * because {@code contributionOf} applies the same membership predicate the rebuild does. That
+     * is the right answer rather than a special case: it was contributing nothing before and
+     * contributes nothing now, and its stored columns still move so that publishing it later is
+     * correct without a backfill.
+     *
+     * @return how many ratings were re-filed, for the summary the moderator sees
+     */
+    private Future<Integer> syncRatingPlaces(SqlConnection tx, long roleId) {
+        return tx.preparedQuery("""
+                SELECT r.id
+                  FROM reviews r
+                  JOIN role_claims rc ON rc.id = r.claim_id
+                 WHERE rc.resolved_role_id = $1
+                   AND r.deleted_at IS NULL
+                """)
+            .execute(Tuple.of(roleId))
+            .compose(rs -> {
+                List<UUID> ids = new ArrayList<>();
+                rs.forEach(row -> ids.add(row.getUUID("id")));
+                if (ids.isEmpty()) return Future.succeededFuture(0);
+                Future<Void> chain = Future.succeededFuture();
+                for (UUID reviewId : ids) {
+                    chain = chain.compose(v -> locationStats.contributionOf(tx, reviewId)
+                        .compose(before -> tx.preparedQuery("""
+                                UPDATE reviews r
+                                   SET declared_country    = ch.declared_country,
+                                       declared_state      = ch.declared_state,
+                                       declared_city       = ch.declared_city,
+                                       declared_precision  = ch.declared_precision,
+                                       company_location_id = ch.company_location_id,
+                                       declared_source     = ch.declared_source,
+                                       declared_text       = ch.declared_text,
+                                       updated_at          = now()
+                                  FROM career_history ch
+                                 WHERE ch.id = $2 AND r.id = $1
+                                """)
+                            .execute(Tuple.of(reviewId, roleId))
+                            .compose(u -> locationStats.resyncManagerReview(tx, reviewId, before))));
+                }
+                return chain.map(ids.size());
             });
     }
 

@@ -227,6 +227,120 @@ class RoleAwareSubmissionIntegrationTest {
         assertEquals(0, countRows("reviews"));
     }
 
+    // -- where the rating is filed -------------------------------------------
+
+    /**
+     * A RATING ABOUT AN EMPLOYMENT WE HOLD IS FILED UNDER THAT EMPLOYMENT'S OWN PLACE.
+     *
+     * <p>The form does not ask where the job was once somebody picks a role we hold, because the
+     * role already says. The title, the employer and the place are facts about the EMPLOYMENT, and
+     * a rating is an opinion about having worked in it: asking again would invite a second answer
+     * to a question that has one, and two answers to one question is how a record starts
+     * disagreeing with itself. So the place is read off the role here.
+     *
+     * <h2>What was wrong before</h2>
+     *
+     * <p>This path wrote no location at all. Every rating submitted through it sat outside every
+     * location scope of its company - counted in the company-wide figure, absent from "Canada",
+     * absent from "Ontario" - and nothing would have reported it, because each number that WAS
+     * there looked perfectly plausible. The flag has never been on in production, so no live
+     * rating was affected; the next one would have been.
+     */
+    @Test
+    void aSelectionTakesItsPlaceFromTheEmploymentItIsAbout() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        locate(role, "Canada", "Ontario", "Kitchener", "city");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+
+        Row rating = reviewRow(out.reviewId());
+        assertEquals("Canada",    rating.getString("declared_country"));
+        assertEquals("Ontario",   rating.getString("declared_state"));
+        assertEquals("Kitchener", rating.getString("declared_city"));
+        assertEquals("city",      rating.getString("declared_precision"));
+        // The provenance travels with it: a place somebody typed must not read as one they picked
+        // off the corpus, which is the whole job of declared_source.
+        assertEquals("corpus",    rating.getString("declared_source"));
+    }
+
+    /**
+     * AND IT REACHES THE LOCATION READ MODEL, which this path did not maintain either.
+     *
+     * <p>Writing the columns is half the work. {@code manager_location_stats_live} is incrementally
+     * maintained from known mutations, and this submission was not one of them: it kept the
+     * manager's own cached average up to date and left the location projection alone. A rating can
+     * therefore be correctly located and still invisible to every filter, which is the failure
+     * this asserts against.
+     *
+     * <p>Every rung, because {@code LocationScope.expand} walks the hierarchy top down: a city
+     * contribution counts toward its state, its country and the company as well. The keys are
+     * normalised tokens with the parent embedded, so London Ontario and London England cannot
+     * collide.
+     */
+    @Test
+    void aPublishedSelectionCountsTowardEveryScopeItsEmploymentBelongsTo() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        locate(role, "Canada", "Ontario", "Kitchener", "city");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+        assertTrue(out.live(), "precondition: an accepted employment publishes at once");
+
+        assertEquals(1, scopeCount("company", ""));
+        assertEquals(1, scopeCount("country", "canada"));
+        assertEquals(1, scopeCount("state",   "canada:ontario"));
+        assertEquals(1, scopeCount("city",    "canada:ontario:kitchener"));
+    }
+
+    /**
+     * A HELD RATING COUNTS NOWHERE, not even company-wide.
+     *
+     * <p>Not a special case in the submission: the projection reads membership with the same
+     * predicate the rebuild uses, and a held rating is not a member. It matters that this is
+     * asserted, because the alternative - projecting on insert and correcting on settle - is the
+     * shape that leaves a public number standing for a rating a moderator later rejects.
+     */
+    @Test
+    void aHeldSelectionIsCountedNowhereUntilItPublishes() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "proposed");
+        locate(role, "Canada", "Ontario", "Kitchener", "city");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+        assertFalse(out.live(), "precondition: a proposed employment holds the rating");
+
+        assertEquals(0, countRows("manager_location_stats_live"));
+    }
+
+    /**
+     * AN EMPLOYMENT NOBODY HAS LOCATED LEAVES THE RATING UNLOCATED.
+     *
+     * <p>It does not fall back to the manager's own country, and the distinction is the reason
+     * {@code career_history} was given location columns of its own: where somebody works today is
+     * not evidence about where they held a job in 2014. Every manager this class inserts carries
+     * {@code country = 'CA'}, so a fallback would show up here as "Canada" rather than as nothing.
+     *
+     * <p>Company-wide still counts it, because an unlocated opinion is not a missing opinion.
+     */
+    @Test
+    void anUnlocatedEmploymentDoesNotLendTheRatingTheManagersCountry() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+
+        Row rating = reviewRow(out.reviewId());
+        assertNull(rating.getString("declared_country"));
+        assertNull(rating.getString("declared_state"));
+        assertNull(rating.getString("declared_city"));
+        assertNull(rating.getString("declared_precision"));
+        assertNull(rating.getLong("company_location_id"));
+
+        assertEquals(1, scopeCount("company", ""));
+        assertEquals(1, countRows("manager_location_stats_live"), "company-wide and nothing else");
+    }
+
     // -- the proposal path ----------------------------------------------------
 
     @Test
@@ -1264,6 +1378,32 @@ class RoleAwareSubmissionIntegrationTest {
                 + "$4,TRUE,$5,'contributor') RETURNING id")
             .execute(Tuple.of(manager, title, LocalDate.parse(startIso), companyId, state))
             .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
+    /**
+     * Give an employment a place of its own, the way the career editor does.
+     *
+     * <p>{@code declared_source = 'corpus'} because these are places chosen from the location
+     * corpus rather than typed, which is what the column records and what the rating inherits.
+     */
+    private void locate(long roleId, String country, String state, String city, String precision)
+            throws Exception {
+        await(pool.preparedQuery("""
+                UPDATE career_history
+                   SET declared_country = $2, declared_state = $3, declared_city = $4,
+                       declared_precision = $5, declared_source = 'corpus'
+                 WHERE id = $1
+                """)
+            .execute(Tuple.of(roleId, country, state, city, precision)));
+    }
+
+    /** How many ratings one scope of the location read model is counting. */
+    private long scopeCount(String type, String key) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT COALESCE(SUM(review_count), 0) AS c FROM manager_location_stats_live "
+                + "WHERE scope_type = $1 AND scope_key = $2")
+            .execute(Tuple.of(type, key))
+            .map(rs -> rs.iterator().next().getLong("c")));
     }
 
     /** A selection whose contributor asserts a departure date AND that the manager was still there. */

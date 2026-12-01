@@ -559,6 +559,83 @@ class CareerEditorIntegrationTest {
         assertNull(after.getString("declared_precision"));
     }
 
+    /**
+     * CORRECTING WHERE A JOB WAS RE-FILES THE RATINGS THAT TOOK THEIR PLACE FROM IT.
+     *
+     * <p>A rating about an employment we hold is not asked where the job was: the role says, so the
+     * rating is filed under the role's declared location when it is written. That makes the role
+     * the one answer to the question, which is the point, and it also means a wrong answer is
+     * wrong in two places. Correcting only the employment would leave every opinion formed in that
+     * job still counted under a city the job was never in, and a location filter would keep
+     * returning them - worse than not knowing, because the numbers would look right.
+     *
+     * <p>Matched through the CLAIM. A rating with no claim is a legacy one whose contributor was
+     * asked for a location and answered, and that answer is their own account of where they
+     * worked; rewriting it from an employment record would replace somebody's statement with an
+     * inference. The second rating here is that case, and it must come out untouched.
+     */
+    @Test
+    void correctingAnEmploymentsLocationRefilesTheRatingsThatInheritedIt() throws Exception {
+        long role = insertRole("Depot Supervisor", "2014-01-01", companyId, "ended");
+        locate(role, "Canada", "Ontario", "Toronto");
+
+        long claim   = insertResolvedClaim(role, insertUser("auth0|claimed-rater", "user"));
+        UUID claimed = insertClaimedRating(claim);
+        UUID legacy  = insertLocatedLegacyRating("Canada", "Quebec", "Montreal");
+
+        JsonObject res = await(managerService.createCareerEditRequest(contributor, managerId,
+            new JsonObject()
+                .put("explanation", "That depot was in Kitchener, not Toronto.")
+                .put("positions", new JsonArray()
+                    .add(correction(role, new JsonArray().add("location"))
+                        .put("declaredCountry", "Canada").put("declaredState", "Ontario")
+                        .put("declaredCity", "Kitchener").put("declaredPrecision", "city")
+                        .put("declaredSource", "corpus")))));
+        await(adminService.approveEdit(adminAuth0, UUID.fromString(res.getString("id"))));
+
+        assertEquals("Kitchener", roleRow(role).getString("declared_city"), "the employment moved");
+
+        Row moved = reviewRow(claimed);
+        assertEquals("Kitchener", moved.getString("declared_city"),
+            "a rating that inherited the role's place follows the correction");
+        assertEquals("Ontario", moved.getString("declared_state"));
+        assertEquals("city",    moved.getString("declared_precision"));
+
+        Row untouched = reviewRow(legacy);
+        assertEquals("Montreal", untouched.getString("declared_city"),
+            "a rating whose contributor stated their own location keeps it: there is no claim "
+            + "behind it, so it never inherited anything to re-file");
+        assertEquals("Quebec", untouched.getString("declared_state"));
+    }
+
+    /**
+     * A CORRECTION TO SOMETHING ELSE LEAVES THE RATINGS' PLACE ALONE.
+     *
+     * <p>The carry-across is gated on {@code location} being in {@code changed_fields}, for the
+     * same reason every other field is: a contributor who fixed a title said nothing about where
+     * the work happened, and re-filing on every correction would turn an unrelated edit into a
+     * silent move of somebody's opinion.
+     */
+    @Test
+    void aTitleCorrectionDoesNotRefileTheRatings() throws Exception {
+        long role = insertRole("Depot Supervisor", "2014-01-01", companyId, "ended");
+        locate(role, "Canada", "Ontario", "Toronto");
+
+        long claim   = insertResolvedClaim(role, insertUser("auth0|claimed-rater", "user"));
+        UUID claimed = insertClaimedRating(claim);
+        await(pool.preparedQuery("UPDATE reviews SET declared_country='Canada', "
+                + "declared_state='Ontario', declared_city='Toronto', declared_precision='city' "
+                + "WHERE id=$1").execute(Tuple.of(claimed)));
+
+        JsonObject res = await(managerService.createCareerEditRequest(contributor, managerId,
+            new JsonObject().put("explanation", "It was Supervisor, not Manager.")
+                .put("positions", new JsonArray()
+                    .add(correction(role, new JsonArray().add("title")).put("title", "Supervisor")))));
+        await(adminService.approveEdit(adminAuth0, UUID.fromString(res.getString("id"))));
+
+        assertEquals("Toronto", reviewRow(claimed).getString("declared_city"));
+    }
+
     // ══════════════════════════════════════════════════════════════════════════
     // Staleness
     // ══════════════════════════════════════════════════════════════════════════
@@ -2004,6 +2081,40 @@ class CareerEditorIntegrationTest {
                 + "VALUES ($1, $2, $3, 4, $4, $5, $6::date, $7::date, 'contributor')")
             .execute(Tuple.of(managerId, rater, who, company, title,
                               LocalDate.parse(fromIso), LocalDate.parse(untilIso))));
+    }
+
+    /** Give an employment a place of its own, as the career editor does. */
+    private void locate(long roleId, String country, String state, String city) throws Exception {
+        await(pool.preparedQuery(
+                "UPDATE career_history SET declared_country=$2, declared_state=$3, "
+                + "declared_city=$4, declared_precision='city', declared_source='corpus' "
+                + "WHERE id=$1")
+            .execute(Tuple.of(roleId, country, state, city)));
+    }
+
+    /**
+     * A rating from before roles existed, carrying the location its contributor was asked for.
+     *
+     * <p>No claim, deliberately: that is what makes it the case the carry-across must not touch.
+     */
+    private UUID insertLocatedLegacyRating(String country, String state, String city)
+            throws Exception {
+        String who   = "legacy-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID   rater = insertUser(who, "user");
+        return await(pool.preparedQuery(
+                "INSERT INTO reviews (manager_id, user_id, author, overall_rating, "
+                + "manager_company, manager_title, worked_from, origin, "
+                + "declared_country, declared_state, declared_city, declared_precision, "
+                + "declared_source) "
+                + "VALUES ($1,$2,$3,4,'Halverson Logistics','Depot Supervisor',"
+                + "'2014-02-01'::date,'contributor',$4,$5,$6,'city','corpus') RETURNING id")
+            .execute(Tuple.of(managerId, rater, who, country, state, city))
+            .map(rs -> rs.iterator().next().getUUID("id")));
+    }
+
+    private Row reviewRow(UUID id) throws Exception {
+        return await(pool.preparedQuery("SELECT * FROM reviews WHERE id=$1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next()));
     }
 
     private long insertRole(String title, String startIso, long company, String status)

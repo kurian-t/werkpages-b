@@ -3004,6 +3004,131 @@ paths:
         '404':
           description: Manager not found
 
+  /api/managers/{id}/selectable-employments:
+    get:
+      operationId: getSelectableEmployments
+      summary: Which jobs a contributor can say they worked under
+      description: >
+        Read-only. The employments of a manager the contributor has ALREADY opened, so the review
+        form can offer them as choices instead of asking for the title and the company as free
+        text. Creates nothing: no manager, no company, no employment, no claim.
+
+        NOT /api/managers/{id}/employments, which is the career EDITOR's read and returns only
+        rows that exist in career_history. This one also returns the manager's current job when
+        no employment record stands behind it, which is the normal case for a search-created
+        manager - so the editor's endpoint answers "nothing" for exactly the profiles where a
+        contributor most needs something to pick.
+
+        Identification cannot serve this. That endpoint answers "who do you mean" from a name;
+        here the person is already chosen, so re-asking would mean splitting the name and trusting
+        the matcher to return the profile the reader is looking at.
+
+        An employment with a null roleId is a current job with no employment record behind it,
+        which search-created managers never have. It is listed because hiding it would make the
+        person look as though they had never worked anywhere, and selectable is false because
+        there is nothing for a claim to resolve to: picking it is the "add the missing job" path.
+
+        FEATURE GATED. Returns 404 unless ROLE_AWARE_SUBMISSION_ENABLED is set, so the endpoint
+        does not exist as far as the public is concerned until the whole flow is ready.
+      tags:
+        - Managers
+      security: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The manager's selectable employments, current roles first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  managerId:
+                    type: integer
+                    format: int64
+                  employments:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        roleId:
+                          type: integer
+                          format: int64
+                          nullable: true
+                          description: >
+                            The employment record's id, or null when the manager's current job has
+                            no record behind it. Never send null as a selection.
+                        companyId:
+                          type: integer
+                          format: int64
+                          nullable: true
+                        company:
+                          type: string
+                          nullable: true
+                        title:
+                          type: string
+                          nullable: true
+                        state:
+                          type: string
+                          description: >
+                            accepted publishes the rating; proposed holds it until a moderator
+                            accepts the employment.
+                        periodKnown:
+                          type: boolean
+                        startDate:
+                          type: string
+                          nullable: true
+                        endDate:
+                          type: string
+                          nullable: true
+                        selectable:
+                          type: boolean
+                          description: False exactly when roleId is null.
+                        isCurrentRoleWithoutRecord:
+                          type: boolean
+                        source:
+                          type: string
+                          nullable: true
+                          description: >
+                            Where the employment record came from. Carried so a client can tell a
+                            contributor's own account of a job from a record written by something
+                            else.
+                        locationCountry:
+                          type: string
+                          nullable: true
+                          description: >
+                            Where the job was. The employment's OWN declaration, with no
+                            inheritance from the manager record: V109 inherits onto the CURRENT
+                            role only, because the manager's present-day location is not evidence
+                            about where a job was held years ago. Absent means genuinely unknown,
+                            so a renderer drops the line rather than printing a partial address.
+
+                            Prefixed because `state` on this object already means the employment's
+                            own state, accepted or proposed.
+                        locationState:
+                          type: string
+                          nullable: true
+                        locationCity:
+                          type: string
+                          nullable: true
+                        companyDomain:
+                          type: string
+                          nullable: true
+                        companyLogoUrl:
+                          type: string
+                          nullable: true
+                        companyBrandfetchIconUrl:
+                          type: string
+                          nullable: true
+        '400':
+          description: Invalid manager ID
+        '404':
+          description: Role-aware submission is not enabled
+
   /api/managers/{id}/recalculate:
     put:
       operationId: recalculateManagerStats

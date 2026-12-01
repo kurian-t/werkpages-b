@@ -61,6 +61,11 @@ public final class RoleAwareSubmissionService {
     private final RoleClaimService claims;
     private final RatingOpportunityService opportunities;
     private final ReviewDisposition dispositions;
+    /*
+      Stateless and takes its connection per call, so it is built here rather than injected, the
+      same way the applier builds one.
+    */
+    private final LocationStatsProjector locationStats = new LocationStatsProjector();
     private final boolean enabled;
 
     public RoleAwareSubmissionService(Pool db) {
@@ -161,6 +166,19 @@ public final class RoleAwareSubmissionService {
     /** Raised when the draft moved under the request and the client must resync. */
     public static final class StaleDraftException extends RuntimeException {
         public StaleDraftException(String m) { super(m); }
+    }
+
+    /**
+     * Raised when the rating's own INSERT found no employment to file it under.
+     *
+     * <p>Its own type rather than {@link StaleSelectionWhileInserting} being folded into
+     * {@link RoleClaimService.StaleSelectionException}: that one means the contributor's SELECTION
+     * went stale before resolution, which is a thing they can act on by choosing again. This means
+     * the role disappeared after we resolved and locked it, which is not supposed to be reachable
+     * at all, and telling the two apart in a log is the difference between a known race and a bug.
+     */
+    public static final class StaleSelectionWhileInserting extends RuntimeException {
+        public StaleSelectionWhileInserting(String m) { super(m); }
     }
 
     public Future<Outcome> submit(Submission s) {
@@ -396,6 +414,27 @@ public final class RoleAwareSubmissionService {
      * rating that is not publishable is refused by the triggers, so guessing wrong would fail the
      * whole submission rather than hold the rating, which is the opposite of what should happen to
      * somebody's contribution.
+     *
+     * <h2>The place comes from the role, and the form never asks for it</h2>
+     *
+     * <p>Where the job was is a fact about the EMPLOYMENT, and this rating is an opinion about
+     * having worked in it. So the row is filed under the role's own declared location, read in the
+     * same statement that writes it, rather than under an answer typed on the rating form. A
+     * contributor who picked Fleet Manager at Pellerin Transit has already told us the place by
+     * picking the role, and asking again invites a second answer to a question that has one.
+     *
+     * <p><b>It is not cosmetic.</b> {@link LocationStatsProjector} scopes a rating by its declared
+     * country, state and city, so a rating with none counts company-wide and appears in no
+     * location filter at all. This statement wrote none, which meant every rating submitted
+     * through the role-aware path was invisible to every location view of its company.
+     *
+     * <p><b>An INSERT ... SELECT rather than a read and then a write.</b> One statement, so there
+     * is no window in which the role's location could change between the two, and no copy of the
+     * seven column names living in Java where it could drift from the schema.
+     *
+     * <p>All seven travel, {@code declared_source} and {@code declared_text} included: if the
+     * role's location was typed by hand rather than chosen, the rating says so too. Dressing an
+     * unverified place up as a corroborated one is the thing those two columns exist to prevent.
      */
     private Future<Outcome> insertRatingAndCharge(SqlConnection tx, Submission s, long claimId,
                                                   RoleClaimService.Resolution resolution) {
@@ -410,26 +449,72 @@ public final class RoleAwareSubmissionService {
                     manager_company, manager_title, worked_from,
                     claim_id, role_basis, role_required, attribution_basis,
                     disposition, gate_eligible, live_since,
-                    verified, helpful_count, weight, created_at, updated_at
+                    verified, helpful_count, weight, created_at, updated_at,
+                    declared_country, declared_state, declared_city, declared_precision,
+                    company_location_id, declared_source, declared_text
                 )
-                VALUES ($1,$2,$3,$4,
-                        $5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-                        $15,$16,$17,
-                        $18,'claimed',TRUE,'role',
-                        'held',FALSE,NULL,
-                        TRUE,0,FALSE,now(),now())
+                SELECT $1,$2,$3,$4,
+                       $5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                       $15,$16,$17,
+                       $18,'claimed',TRUE,'role',
+                       'held',FALSE,NULL,
+                       TRUE,0,FALSE,now(),now(),
+                       ch.declared_country, ch.declared_state, ch.declared_city,
+                       ch.declared_precision, ch.company_location_id,
+                       ch.declared_source, ch.declared_text
+                  FROM career_history ch
+                 WHERE ch.id = $19
                 RETURNING id
                 """)
             .execute(Tuple.of(s.managerId(), s.userId(), s.author(), s.overall())
                 .addValue(c[0]).addValue(c[1]).addValue(c[2]).addValue(c[3]).addValue(c[4])
                 .addValue(c[5]).addValue(c[6]).addValue(c[7]).addValue(c[8]).addValue(c[9])
                 .addValue(s.managerCompany()).addValue(s.title()).addValue(s.workedFrom())
-                .addValue(claimId))
-            .map(rs -> rs.iterator().next().getUUID("id"))
+                .addValue(claimId).addValue(resolution.roleId()))
+            .map(rs -> {
+                var it = rs.iterator();
+                if (!it.hasNext()) {
+                    /*
+                      The role the rating was about is not there, so nothing was written.
+
+                      Unreachable as the paths stand: a selection locked the row FOR SHARE in the
+                      statement that validated it, and a proposal either created the row or locked
+                      the canonical one it linked to. Said out loud anyway, because an INSERT ...
+                      SELECT writes nothing when its FROM is empty and the next line would read a
+                      row that does not exist - a NoSuchElementException and a 500 in place of the
+                      one fact worth knowing, which is that the employment vanished mid-submission.
+                    */
+                    throw new StaleSelectionWhileInserting(
+                        "That employment changed while the rating was being saved. Try again.");
+                }
+                return it.next().getUUID("id");
+            })
             .compose(reviewId -> charge(tx, s, claimId)
                 .compose(ordinal -> claims.settle(tx, reviewId, dispositions)
                     .compose(live -> (live
+                            /*
+                              THE LOCATION READ MODEL, WHICH THIS PATH NEVER MAINTAINED.
+
+                              `recalculate` keeps the manager's own cached average. The location
+                              figures are a different projection, and nothing here touched it - so
+                              a rating submitted through this path was missing from every location
+                              view of its company even once it was public, and only a full rebuild
+                              would ever have found it.
+
+                              An addition, hence an empty `before`: the row was inserted held, and
+                              a held rating is outside the projection's membership predicate, so
+                              there was nothing projected to subtract. Going through
+                              `resyncManagerReview` rather than applying facts directly means this
+                              reads membership with the same predicate the rebuild uses, which is
+                              the agreement section 21 asks for.
+
+                              A rating that is still held projects nothing at all, correctly. What
+                              publishes it later is a moderator accepting the employment, and that
+                              path has its own projection to answer for.
+                            */
                             ? recalculate(tx, s.managerId())
+                                .compose(v -> locationStats.resyncManagerReview(
+                                    tx, reviewId, Optional.empty()))
                             : Future.<Void>succeededFuture())
                         .compose(v -> live
                             ? Future.<String>succeededFuture(null)

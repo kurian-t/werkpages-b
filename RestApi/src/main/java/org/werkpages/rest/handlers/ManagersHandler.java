@@ -552,6 +552,42 @@ public class ManagersHandler {
             });
     }
 
+    // ── GET /api/managers/:id/selectable-employments ──────────────────────────
+
+    /**
+     * Which jobs a contributor can say they worked under, for a manager they have already opened.
+     *
+     * <p>The review form on a manager's profile asked the contributor to TYPE the title and the
+     * company. Nothing linked the answer to an employment, so the rating carried a remembered
+     * string and {@code legacy_rating_employer} was left to match it back to an employer by name.
+     * This is the list the form offers instead.
+     *
+     * <p>Identification cannot serve this. It answers "who do you mean" from a NAME, and here the
+     * person is already chosen, so re-asking would mean splitting the name and trusting the
+     * matcher to return the profile the reader is already looking at.
+     *
+     * <p>Read-only and creates nothing. FEATURE GATED on the same flag as its siblings: until the
+     * whole role-aware flow is verified, this endpoint does not exist as far as the public is
+     * concerned, and the form keeps the typed fields.
+     */
+    public void handleSelectableEmployments(RoutingContext ctx) {
+        if (!RoleClaimService.roleAwareSubmissionEnabled()) {
+            respond(ctx, 404, new JsonObject().put("error", "Not found"));
+            return;
+        }
+        long managerId;
+        try {
+            managerId = Long.parseLong(ctx.pathParam("id"));
+        } catch (NumberFormatException e) {
+            respond(ctx, 400, new JsonObject().put("error", "Invalid manager ID")); return;
+        }
+        service.employmentsForManager(managerId)
+            .onSuccess(result -> ctx.response()
+                .putHeader("Content-Type", "application/json")
+                .end(result.encode()))
+            .onFailure(err -> handleError(ctx, err));
+    }
+
     // ── POST /api/managers/rate-with-role ────────────────────────────────────
 
     /**

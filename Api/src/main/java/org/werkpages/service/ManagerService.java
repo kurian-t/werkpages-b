@@ -8048,6 +8048,85 @@ public class ManagerService {
         return out;
     }
 
+    /**
+     * One employment, as the selection screen reads it.
+     *
+     * <p>Extracted so that identification and {@link #employmentsForManager} emit the SAME shape.
+     * It was assembled inline in {@code identifyManager}, and the review form needed the identical
+     * payload for a manager it already knows: a second copy would have been two contracts for one
+     * client type, and the one that drifted would have been whichever had no test naming it.
+     *
+     * @param r a row from {@code ManagerRepository.findSelectableEmployments}
+     */
+    private static JsonObject employmentJson(Row r) {
+        return new JsonObject()
+            .put("roleId",       r.getLong("role_id"))
+            .put("companyId",    r.getLong("company_id"))
+            .put("company",      r.getString("company"))
+            .put("title",        r.getString("title"))
+            .put("state",        r.getString("state"))
+            .put("periodKnown",  r.getBoolean("period_known"))
+            .put("startDate",    r.getLocalDate("start_date") == null
+                                 ? null : r.getLocalDate("start_date").toString())
+            .put("endDate",      r.getLocalDate("end_date") == null
+                                 ? null : r.getLocalDate("end_date").toString())
+            // No career_history row behind it, so it cannot be a resolved
+            // selection: picking it is the "employment missing" path. The client
+            // needs to know, because the difference decides whether the rating
+            // publishes now or waits for a moderator.
+            .put("selectable",   r.getLong("role_id") != null)
+            .put("isCurrentRoleWithoutRecord",
+                 r.getBoolean("is_current_role_without_record"))
+            /*
+              WHERE THE RECORD CAME FROM. Not rendered today and not filtered on today, and
+              deliberately sent anyway: the moment anything other than a person writes an
+              employment, a client that cannot see this column cannot tell the difference, and
+              adding it later would mean changing a contract two screens already depend on.
+            */
+            .put("source",       r.getString("source"))
+            // Where the job was, for the role card. Any of the three may be null; the card drops
+            // the line rather than printing a partial address.
+            /*
+              NAMED locationState, NOT state. `state` on this object already means the employment's
+              own state - accepted or proposed - and a second `state` key would have silently
+              overwritten it, because the later put wins. The career state decides whether the
+              rating publishes, so losing it would be the expensive half of the collision.
+            */
+            .put("locationCountry", r.getString("loc_country"))
+            .put("locationState",   r.getString("loc_state"))
+            .put("locationCity",    r.getString("loc_city"))
+            // The employer's logo identity, so the selection screen draws the
+            // company. All three are sent because the renderer resolves them in
+            // order and a name alone makes it guess a domain.
+            .put("companyDomain", r.getString("company_domain"))
+            .put("companyLogoUrl", r.getString("company_logo_url"))
+            .put("companyBrandfetchIconUrl",
+                 r.getString("company_brandfetch_icon_url"));
+    }
+
+    /**
+     * The employments of a manager the contributor has ALREADY chosen.
+     *
+     * <p>Identification answers "who do you mean", from a name. On a manager's own profile that
+     * question is already settled, so asking it again would mean splitting the name, re-running
+     * the matcher and hoping the row the reader is looking at comes back first. This reads the one
+     * manager instead.
+     *
+     * <p>Read-only, and creates nothing: no manager, no company, no claim, no employment. Picking
+     * one of these is what creates anything, and proposing a missing one is the submission path's
+     * job rather than this endpoint's.
+     */
+    public Future<JsonObject> employmentsForManager(long managerId) {
+        return managerRepo.findSelectableEmployments(java.util.List.of(managerId))
+            .map(rows -> {
+                JsonArray employments = new JsonArray();
+                for (Row r : rows) employments.add(employmentJson(r));
+                return new JsonObject()
+                    .put("managerId", managerId)
+                    .put("employments", employments);
+            });
+    }
+
     public Future<JsonObject> identifyManager(String firstName, String lastName,
                                               String company, String title, Long companyId) {
         return identifyManager(firstName, lastName, company, title, companyId, null);
@@ -8070,33 +8149,8 @@ public class ManagerService {
                     // manager id -> its selectable employments, in the order the query returned.
                     java.util.Map<Long, JsonArray> byManager = new java.util.LinkedHashMap<>();
                     for (Row r : employmentRows) {
-                        JsonObject e = new JsonObject()
-                            .put("roleId",       r.getLong("role_id"))
-                            .put("companyId",    r.getLong("company_id"))
-                            .put("company",      r.getString("company"))
-                            .put("title",        r.getString("title"))
-                            .put("state",        r.getString("state"))
-                            .put("periodKnown",  r.getBoolean("period_known"))
-                            .put("startDate",    r.getLocalDate("start_date") == null
-                                                 ? null : r.getLocalDate("start_date").toString())
-                            .put("endDate",      r.getLocalDate("end_date") == null
-                                                 ? null : r.getLocalDate("end_date").toString())
-                            // No career_history row behind it, so it cannot be a resolved
-                            // selection: picking it is the "employment missing" path. The client
-                            // needs to know, because the difference decides whether the rating
-                            // publishes now or waits for a moderator.
-                            .put("selectable",   r.getLong("role_id") != null)
-                            .put("isCurrentRoleWithoutRecord",
-                                 r.getBoolean("is_current_role_without_record"))
-                            // The employer's logo identity, so the selection screen draws the
-                            // company. All three are sent because the renderer resolves them in
-                            // order and a name alone makes it guess a domain.
-                            .put("companyDomain", r.getString("company_domain"))
-                            .put("companyLogoUrl", r.getString("company_logo_url"))
-                            .put("companyBrandfetchIconUrl",
-                                 r.getString("company_brandfetch_icon_url"));
                         byManager.computeIfAbsent(r.getLong("manager_id"), k -> new JsonArray())
-                                 .add(e);
+                                 .add(employmentJson(r));
                     }
 
                     JsonArray candidates = new JsonArray();
