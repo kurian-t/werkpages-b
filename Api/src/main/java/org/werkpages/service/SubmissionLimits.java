@@ -47,19 +47,27 @@ public final class SubmissionLimits {
     public static final int DAILY_COMPANIES = 12;
 
     /**
-     * How many PENDING managers one address may capture by searching, per 24 hours.
+     * How many UNKNOWN-MANAGER SEARCHES one address may make per 24 hours.
      *
-     * <p>Ten, matching {@link #DAILY_MANAGERS}, because it caps the same thing arriving by a
-     * different door: a manager row headed for the moderation queue. {@code DAILY_MANAGERS} counts
-     * per account and this path has no account, which is why it needed its own number rather than
-     * reusing that one - and why nothing bounded this path at all before 2026-12-02.
+     * <p>Fifty, and the question that set it was "is it normal for a person to sit around and
+     * search fifty managers in an hour?" It is not. A heavy real user searches a handful; fifty
+     * unknown names from one address in a day is enumeration or a scraper, and this is the number
+     * that separates the two.
      *
-     * <p>Generous on purpose. Ten unknown managers in a day is a person using the site heavily, not
-     * an attack, and the cost of being wrong here is invisible to them: over the cap the search
-     * still answers normally and simply records nothing, so a real user loses a queue entry they
-     * never knew existed. An attacker loses the ability to fill the queue.
+     * <p><b>It counts searches that found nobody</b>, not keystrokes and not searches that matched
+     * an existing profile. A search that finds a manager costs nothing and is the feature working;
+     * a search that finds nobody is the one that writes a row into the moderation queue, and that
+     * write was the only one in the product with no limit of any kind on it. Every other write
+     * counts {@code countSubmittedTodayByUser} - per ACCOUNT - and this path has no account, so
+     * none of them reached it.
+     *
+     * <p>Over the cap the search still answers normally and simply records nothing, because section
+     * 10 of the search-flow document requires it: "A visitor only knows they are searching, so no
+     * challenge or error may appear on this path." Nothing a visitor can observe changes, since a
+     * captured row is {@code pending_approval} and was never going to be shown to them.
      */
-    public static final int DAILY_CAPTURES = 10;
+    public static final int DAILY_UNKNOWN_SEARCHES = 50;
+
 
     /**
      * Interview experiences per day.

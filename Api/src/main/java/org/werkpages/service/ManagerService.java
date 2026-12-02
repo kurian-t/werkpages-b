@@ -7399,6 +7399,41 @@ public class ManagerService {
         // searched, which is true whether or not it produced a row. Hanging the observation off the
         // created manager would silently drop every repeat search for a name we already hold —
         // exactly the searches worth counting.
+        /*
+          THE PER-ADDRESS SEARCH CAP, FIRST, BEFORE ANY WORK AT ALL.
+
+          Fifty unknown-manager searches per address per 24 hours. Over that, this returns here:
+          no geo observation, no lookup, no company resolution, no row. One indexed count against
+          unknown_search_quota and nothing else.
+
+          WHY THIS PATH HAD NO LIMIT. Every other write counts countSubmittedTodayByUser - per
+          ACCOUNT - and a logged-out search has no account, so none of them reached it. The ghost
+          quotas look like they cover it and do not: they decide whether a search PUBLISHES, and
+          when one holds the search still recorded a pending row here. Measured on 2026-12-02, 780
+          of ~810 submissions in 30 days arrived this way while every named account had three to
+          ten.
+
+          WHY FIFTY. "Is it normal for a person to sit around and search 50 managers in an hour?"
+          It is not. A heavy real user searches a handful; fifty unknown names from one address in
+          a day is enumeration or a scraper.
+
+          SILENT, because section 10 of the search-flow document requires it: "A visitor only knows
+          they are searching, so no challenge or error may appear on this path." The caller gets the
+          same success it always got and the same ordinary "no manager found" on screen. Nothing a
+          visitor can observe changes, because the row this would have written is pending_approval
+          and was never going to be served to them.
+
+          AHEAD OF THE OBSERVATION DELIBERATELY. The observation exists to record that somebody
+          searched, whether or not it produced a row - but an address past fifty is no longer
+          telling us anything about where real people are searching from, and the point of
+          returning here is to stop doing work for it.
+        */
+        return managerRepo.countRecentUnknownSearches(null, submission.clientIp()).compose(searchesUsed -> {
+        if (searchesUsed >= SubmissionLimits.DAILY_UNKNOWN_SEARCHES) {
+            System.err.println("Unknown-search cap reached for this address; recording nothing for \""
+                + name + "\"");
+            return Future.<Void>succeededFuture();
+        }
         return geoObservations.record(GeoObservationRepository.SUBJECT_SEARCH, null,
                                       GeoObservationRepository.ACTION_SEARCH, observed)
             .compose(obsDone -> managerRepo.findCapturedByNameAndCompany(name, fCompany))
@@ -7406,48 +7441,17 @@ public class ManagerService {
             // If it's already pending (from a prior anonymous capture), skip — don't duplicate.
             .compose(rows -> {
                 if (rows.iterator().hasNext()) return Future.<Void>succeededFuture(); // already exists
-                /*
-                  THE PER-ADDRESS CAPTURE CAP.
-
-                  This was the one write in the product with no limit on it at all. Every other
-                  one counts countSubmittedTodayByUser - per ACCOUNT - and this path has no
-                  account, so none of them reached it. The ghost quotas look like they cover it
-                  and do not: they decide whether a search PUBLISHES, and when one holds the
-                  search still records a pending row here. Measured on 2026-12-02, 780 of ~810
-                  submissions in 30 days arrived this way while every named account had between
-                  three and ten.
-
-                  SILENT, because section 10 of the search-flow document requires it: "A visitor
-                  only knows they are searching, so no challenge or error may appear on this
-                  path." Over the cap this records nothing and returns success, and the caller
-                  sees the same ordinary "no manager found" it would have seen anyway. No tile is
-                  rendered either way, because a captured row is pending_approval and never
-                  servable - so skipping the write changes nothing a visitor can observe.
-
-                  Counted BEFORE the company is resolved, so an address over its cap cannot mint
-                  a company row on the way to a manager it is not allowed to create.
-                */
-                return managerRepo.countRecentCaptures(null, submission.clientIp())
-                    .compose(used -> {
-                        if (used >= SubmissionLimits.DAILY_CAPTURES) {
-                            System.err.println("Capture cap reached for this address; recording nothing for \""
-                                + name + "\"");
-                            return Future.<Void>succeededFuture();
-                        }
-                        return companyIdForCapture(body.getLong("companyId"), fCompany, resolvedLogoUrl,
-                                                   submission.clientIp())
-                            .compose(resolvedCompanyId -> managerRepo.createPending(
-                                name, fCompany, fTitle, "active", country, fState, resolvedLogoUrl, resolvedCompanyId))
-                            /*
-                              Recorded against the quota only once the row exists. Best effort:
-                              see recordCapture - losing this costs one extra capture, which is
-                              preferable to failing a search over bookkeeping.
-                            */
-                            .compose(row -> managerRepo.recordCapture(null, submission.clientIp(),
-                                                                      row == null ? null : row.getLong("id")))
-                            .mapEmpty();
-                    });
+                // Capped: this row is pending_approval and never public, so it must not be
+                // able to mint public company rows without limit.
+                return companyIdForCapture(body.getLong("companyId"), fCompany, resolvedLogoUrl,
+                                           submission.clientIp())
+                    .compose(resolvedCompanyId -> managerRepo.createPending(
+                        name, fCompany, fTitle, "active", country, fState, resolvedLogoUrl, resolvedCompanyId))
+                    .compose(row -> managerRepo.recordUnknownSearch(null, submission.clientIp(),
+                                                                    row == null ? null : row.getLong("id")))
+                    .mapEmpty();
             });
+        });
     }
 
     /**
