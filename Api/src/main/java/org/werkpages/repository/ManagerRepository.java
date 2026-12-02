@@ -765,13 +765,25 @@ public class ManagerRepository {
      *
      * <p>Rejected rows are left out: nobody is going to publish one, so judging it spends money
      * to answer a question with no consequence.
+     *
+     * <p><b>PENDING SORTS FIRST, and that clause is a bug fix.</b> The order was {@code created_at}
+     * alone, and this database holds roughly four thousand approved and ghost managers from a
+     * one-off government-records import, all of them older than every pending submission. So the
+     * fifty oldest unjudged rows were fifty profiles that were already public, the whole nightly
+     * batch went on those, and the admin queue got no verdicts at all - about eighty passes before
+     * it would have reached the first pending row, paying the model nightly to judge profiles
+     * nobody was about to publish. It reported as "no AI messages on the managers" with nothing in
+     * any log, because the sweep ran perfectly on the wrong fifty.
+     *
+     * <p>{@code created_at} still orders within each group, so it is oldest-submission-first inside
+     * the queue, which is the order the queue is worked in.
      */
     public Future<java.util.List<Long>> findAwaitingAutoReview(int limit) {
         return db.preparedQuery("""
                 SELECT id FROM managers
                  WHERE auto_reviewed_at IS NULL
                    AND approval_status IN ('pending_approval', 'approved', 'ghost')
-                 ORDER BY created_at
+                 ORDER BY (approval_status <> 'pending_approval'), created_at
                  LIMIT $1
                 """)
             .execute(Tuple.of(limit))

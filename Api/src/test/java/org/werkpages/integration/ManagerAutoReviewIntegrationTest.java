@@ -570,6 +570,67 @@ class ManagerAutoReviewIntegrationTest {
         return new ManagerAutoReviewService(pool, managers, suggestions, client, mode, admin);
     }
 
+    /**
+     * THE NIGHTLY BATCH REACHES THE ADMIN QUEUE, instead of spending itself on published rows.
+     *
+     * <p>{@code findAwaitingAutoReview} selects {@code pending_approval}, {@code approved} AND
+     * {@code ghost}, which is deliberate: a verdict on a ghost raises a flag on something already
+     * published, and nothing else looks at ghosts at all. What was NOT deliberate is the order it
+     * took them in.
+     *
+     * <h2>What this broke, in production, on 2026-12-02</h2>
+     *
+     * <p>It was {@code ORDER BY created_at} alone, and this site holds roughly four thousand
+     * approved and ghost managers from a one-off government-records import, every one of them
+     * older than every pending submission. So the fifty oldest unjudged rows were fifty ancient
+     * published profiles, the whole batch went on those, and the admin queue the operator actually
+     * reads got no verdicts at all. At fifty a night it would have taken about eighty passes to
+     * reach the first pending row, paying the model each night to answer a question about profiles
+     * nobody was about to publish.
+     *
+     * <p>The operator's report was simply that no AI messages appeared on the managers. Nothing
+     * errored, the flag was on, the sweep ran, the verdicts were written. They were written about
+     * the wrong fifty managers.
+     *
+     * <p>So pending sorts first, and {@code created_at} still orders within each group: oldest
+     * submission first, which is the order the queue is worked in.
+     */
+    @Test
+    void theNightlyBatchJudgesPendingSubmissionsBeforeAlreadyPublishedOnes() throws Exception {
+        /*
+          Ages chosen to be the production shape: the published rows are OLDER than the pending
+          one, so a plain created_at order puts them first and starves the queue. Set explicitly
+          rather than relying on insert order, because the bug is entirely about created_at.
+        */
+        long oldGhost     = insertManager("Ancient Ghost",    "ghost",            0);
+        long oldApproved  = insertApproved("Ancient Approved", 3);
+        long newPending   = insertPending("Fresh Submission");
+
+        await(pool.preparedQuery(
+                "UPDATE managers SET created_at = now() - interval '3 years' WHERE id = ANY($1)")
+            .execute(Tuple.of(new Long[]{ oldGhost, oldApproved })));
+        await(pool.preparedQuery(
+                "UPDATE managers SET created_at = now() WHERE id = $1")
+            .execute(Tuple.of(newPending)));
+
+        /*
+          A limit of one. The whole defect is which row the batch spends itself on, so a batch of
+          one is the sharpest possible statement of it: with the old ORDER BY this returns a
+          three-year-old published profile and the pending submission is never reached.
+        */
+        java.util.List<Long> first = await(managers.findAwaitingAutoReview(1));
+
+        assertEquals(java.util.List.of(newPending), first,
+            "the pending submission must be judged before profiles that are already public");
+
+        // And the published rows are still judged, just afterwards: dropping them would give up
+        // the ghost flagging the query's own comment argues for.
+        java.util.List<Long> all = await(managers.findAwaitingAutoReview(50));
+        assertEquals(newPending, all.get(0), "pending first");
+        assertTrue(all.contains(oldGhost) && all.contains(oldApproved),
+            "live rows are deprioritised, NOT excluded");
+    }
+
     private Row latest(long managerId) throws Exception {
         return await(pool.preparedQuery(
                 "SELECT * FROM manager_auto_reviews WHERE manager_id = $1 "
