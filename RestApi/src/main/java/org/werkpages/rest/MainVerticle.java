@@ -51,6 +51,7 @@ import org.werkpages.repository.MergeSuggestionsRepository;
 import org.werkpages.repository.ResumeRepository;
 
 import org.werkpages.service.MaintenanceSweep;
+import org.werkpages.service.ManagerAutoReviewService;
 import org.werkpages.service.BrandfetchClient;
 import org.werkpages.service.DomainResolver;
 import io.vertx.core.AbstractVerticle;
@@ -266,6 +267,47 @@ public class MainVerticle extends AbstractVerticle {
                           simply skips that step and logos fall through to the letter tile.
                         */
                         String brandfetchClientId = System.getenv("BRANDFETCH_CLIENT_ID");
+
+                        /*
+                          ONE CLIENT FOR EVERY AI JOB, BUILT BEFORE THE FIRST OF THEM.
+
+                          It was built further down, beside the two jobs that use it, which meant
+                          the maintenance sweep above could not reach it. Hoisted rather than
+                          duplicated: a second client would be a second place to configure a
+                          timeout and a second thing to forget when the key moves.
+
+                          Null when no key is set, which is every test run and any deployment
+                          that has not opted in. Everything downstream treats that as "the AI
+                          jobs are off", which is the behaviour it already had.
+                        */
+                        final AnthropicClient anthropicClient =
+                            (secrets.anthropicApiKey != null && !secrets.anthropicApiKey.isBlank())
+                                ? new AnthropicClient(vertx, secrets.anthropicApiKey)
+                                : null;
+
+                        /*
+                          THE AUTOMATED FIRST PASS, off unless MANAGER_AUTO_REVIEW_ENABLED is set.
+
+                          Constructed even when the flag is off, because the constructor is what
+                          refuses an unimplemented mode: a deployment that sets FULL should fail
+                          at boot rather than run looking enabled and publishing nothing.
+                        */
+                        final ManagerAutoReviewService autoReviewService = anthropicClient == null
+                            ? null
+                            : new ManagerAutoReviewService(Database.getPool(), managerRepo,
+                                                           mergeSuggestionsRepo, anthropicClient,
+                                                           adminService);
+                        if (autoReviewService != null) {
+                            // Judged as it is written, as well as by the nightly catch-up. The
+                            // call is fire-and-forget: a search never waits on it and an outage
+                            // at the API cannot fail one.
+                            managerService.withAutoReview(autoReviewService);
+                        }
+                        if (autoReviewService != null && ManagerAutoReviewService.enabled()) {
+                            System.out.println("\u2713 manager auto review ready, mode "
+                                + ManagerAutoReviewService.configuredMode());
+                        }
+
                         new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
                                              proofChallengeRepo, confidenceRepo,
                                              new BrandfetchClient(vertx, brandfetchClientId))
@@ -280,6 +322,9 @@ public class MainVerticle extends AbstractVerticle {
                             // Retention for a signed-in contributor's private drafts, on the same
                             // daily schedule. A second timer would be a second thing to forget.
                             .withContributionDrafts(new org.werkpages.repository.ContributionDraftRepository(Database.getPool()))
+                            // The catch-up pass over managers nothing has judged yet. A no-op
+                            // when the flag is off, which is the default.
+                            .withAutoReview(autoReviewService)
                             .schedule(vertx);
 
                         // ── company_stats_live reconciliation (safety net — primary updates go
@@ -397,8 +442,7 @@ public class MainVerticle extends AbstractVerticle {
                         // ── AI jobs (deduplication + industry classification) ──────────────────
                         DeduplicationJob          deduplicationJob;
                         IndustryClassificationJob industryJob;
-                        if (secrets.anthropicApiKey != null && !secrets.anthropicApiKey.isBlank()) {
-                            AnthropicClient anthropicClient = new AnthropicClient(vertx, secrets.anthropicApiKey);
+                        if (anthropicClient != null) {
                             deduplicationJob = new DeduplicationJob(mergeSuggestionsRepo, anthropicClient);
                             industryJob      = new IndustryClassificationJob(companyRepo, anthropicClient);
                             companyRepo.setClassifier(anthropicClient); // classify each new company on creation

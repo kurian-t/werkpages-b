@@ -81,6 +81,24 @@ class AdminServiceTest {
         when(managerRepo.reslug(anyLong(), anyString())).thenReturn(Future.succeededFuture());
         when(managerRepo.findSlugs(anyLong())).thenReturn(Future.succeededFuture(Optional.empty()));
         when(managerRepo.findCurrentRoleStart(anyLong())).thenReturn(Future.succeededFuture(Optional.empty()));
+        /*
+          THE DUPLICATE-CANDIDATE LOOKUP THE PENDING QUEUE NOW MAKES.
+
+          getPendingManagers composes on this, so an unstubbed mock returns null and the whole
+          queue NPEs - which is what these tests reported, in both products, the moment the
+          lookalike search was added to the admin payload. A mocked unit test cannot see a new
+          collaborator method appear; only running it can.
+
+          The default is "nothing resembles these", so every existing test keeps meaning what it
+          meant: they are about how a pending row is mapped and paged, not about duplicates. A test
+          that cares about lookalikes stubs its own rows.
+        */
+        // rowSetOf() does its own stubbing, so it is built BEFORE the when(...) rather than
+        // inside it: Mockito reads a nested stubbing as an unfinished one and then fails every
+        // test in the class with UnfinishedStubbingException pointing at this line.
+        RowSet<Row> noLookalikes = rowSetOf();
+        when(managerRepo.findLiveLookalikes(anyList()))
+            .thenReturn(Future.succeededFuture(noLookalikes));
         // The merge is a transaction over six tables now, so it lives in its own collaborator and
         // is injected here as a double. What it DOES is covered against a real database by
         // ManagerMergeIntegrationTest; what these tests still own is the orchestration around it.

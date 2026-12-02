@@ -44,6 +44,14 @@ public class MaintenanceSweep {
     /** How often it repeats once it has started. */
     public static final long PERIOD_MS = 86_400_000L;
 
+    /**
+     * How many managers one night judges.
+     *
+     * <p>Small on purpose. A prompt that turns out to be wrong should be wrong about fifty rows
+     * before anybody reads the first night's verdicts, not about the whole backlog.
+     */
+    public static final int AUTO_REVIEW_BATCH = 50;
+
     private final ReviewRepository         reviewRepo;
     private final ManagerRepository        managerRepo;
     private final CompanyRepository        companyRepo;
@@ -66,6 +74,8 @@ public class MaintenanceSweep {
 
     /** Optional: absent when no Brandfetch client id is configured. */
     private final BrandfetchClient brandfetch;
+    /** Null unless wired by {@link #withAutoReview}, and absent is the normal case. */
+    private ManagerAutoReviewService autoReview;
 
     /**
      * One run at a time, however long a run takes.
@@ -188,6 +198,19 @@ public class MaintenanceSweep {
         return this;
     }
 
+    /**
+     * Wires in the automated first pass over unreviewed managers. Chainable.
+     *
+     * <p>THE CATCH-UP PARTNER to reviewing on write, and in shadow mode it is the whole of it.
+     * Nothing acts on a verdict yet, so judging a submission the instant it is written buys
+     * nothing and would put a metered API call on the search path. The sweep gathers the same
+     * evidence and cannot slow anybody's search down.
+     */
+    public MaintenanceSweep withAutoReview(ManagerAutoReviewService service) {
+        this.autoReview = service;
+        return this;
+    }
+
     /** Wires in the interview restore. Chainable, like {@code withCompanyReviews}. */
     public MaintenanceSweep withInterviews(org.werkpages.repository.InterviewRepository repo) {
         this.interviewRepo = repo;
@@ -233,8 +256,56 @@ public class MaintenanceSweep {
                 awardStandingCredit(),
                 refreshExpiredPlaceholders(),
                 checkEmploymentStatusDrift(),
+                autoReviewUnreviewedManagers(),
                 resolveBrands()))
             .mapEmpty();
+    }
+
+    /**
+     * The automated first pass over managers nothing has looked at yet.
+     *
+     * <h2>What it picks up</h2>
+     *
+     * <p>Rows with no {@code auto_reviewed_at}, oldest first, pending and live alike. A ghost is
+     * already published, so a verdict on one can only ever raise a flag for a person; a pending
+     * row is the case the queue exists for. Both are worth judging and the audit records which
+     * it was, because the same verdict means different things on each.
+     *
+     * <h2>Sequential, batched and small</h2>
+     *
+     * <p>Somebody else's rate limit and a metered bill, with no deadline attached: a backlog
+     * clears over a few nights rather than in one burst. The batch is deliberately modest so
+     * that a prompt that turns out to be wrong is wrong about fifty rows, not fifty thousand,
+     * before anybody reads the first night's verdicts.
+     *
+     * <h2>Per-row recovery</h2>
+     *
+     * <p>One submission that fails must not end the sweep. {@code review} already records a
+     * failure as a decision and never throws for a submission's sake; this guards the chain
+     * anyway, because an exception here would also skip the nine other sweeps behind it.
+     */
+    private Future<Void> autoReviewUnreviewedManagers() {
+        if (autoReview == null || !ManagerAutoReviewService.enabled()) {
+            return Future.succeededFuture();
+        }
+        return managerRepo.findAwaitingAutoReview(AUTO_REVIEW_BATCH)
+            .compose(ids -> {
+                Future<Void> chain = Future.succeededFuture();
+                for (Long id : ids) {
+                    chain = chain.compose(v -> autoReview.review(id)
+                        .<Void>mapEmpty()
+                        .recover(err -> {
+                            System.out.println("\u00b7 auto review failed for manager " + id + ": " + err);
+                            return Future.succeededFuture();
+                        }));
+                }
+                return chain.map(v -> {
+                    if (!ids.isEmpty()) {
+                        System.out.println("\u00b7 auto review: judged " + ids.size() + " manager(s)");
+                    }
+                    return null;
+                });
+            });
     }
 
     /**

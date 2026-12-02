@@ -192,6 +192,27 @@ public class AdminService {
                         .put("overallRating", row.getBigDecimal("overall_rating"))
                         .put("reviewsCount", row.getInteger("reviews_count"))
                         .put("createdAt",    row.getOffsetDateTime("created_at").toString())
+                        /* The automated verdict, kept after publication so it can be looked
+                           back on. See the repository query. */
+                        .put("autoReviewOutcome",    row.getString("auto_review_outcome"))
+                        .put("autoReviewedAt",       row.getOffsetDateTime("auto_reviewed_at") == null
+                                                     ? null
+                                                     : row.getOffsetDateTime("auto_reviewed_at").toString())
+                        .put("autoReviewVerdict",      row.getString("ar_verdict"))
+                        .put("autoReviewConfidence",   row.getString("ar_confidence"))
+                        .put("autoReviewCorroboration", row.getString("ar_corroboration"))
+                        .put("autoReviewReason",       row.getString("ar_reason"))
+                        .put("autoReviewGate",         row.getString("ar_gate_reason"))
+                        .put("autoReviewModel",        row.getString("ar_model"))
+                        .put("autoReviewDuplicateOf",  row.getLong("ar_duplicate_of"))
+                        .put("autoReviewEvidence",
+                             row.getValue("ar_evidence") == null
+                                 ? null
+                                 : new JsonObject(row.getValue("ar_evidence").toString()))
+                        .put("autoReviewCorrections",
+                             row.getValue("ar_corrections") == null
+                                 ? null
+                                 : new JsonObject(row.getValue("ar_corrections").toString()))
                         /*
                           THE LOCATION, which this projection omitted entirely.
 
@@ -239,10 +260,58 @@ public class AdminService {
     public Future<JsonObject> getPendingManagers(String auth0Id, int limit, int offset) {
         return requireAdmin(auth0Id)
             .compose(adminId -> managerRepo.findPendingForAdmin(limit, offset))
-            .map(rows -> {
+            /*
+              WHAT MAY ALREADY EXIST, ATTACHED TO THE ROW IT IS ABOUT.
+
+              Deciding a pending manager used to mean leaving the queue for the merge tab, finding
+              the existing profile by hand, merging and coming back. The information needed to
+              make that offer is one query away, so the queue carries it and the decision happens
+              where the decision is being made.
+
+              Fetched after the page rather than joined into it: the lookalike predicate is a
+              self-join on a name distance, and folding it into the pending query would make the
+              queue's own plan depend on it. One extra round trip for the whole page.
+            */
+            .compose(rows -> {
+                java.util.List<Row> page = new java.util.ArrayList<>();
+                java.util.List<Long> ids = new java.util.ArrayList<>();
+                for (Row row : rows) { page.add(row); ids.add(row.getLong("id")); }
+                return managerRepo.findLiveLookalikes(ids).map(candidates -> {
+                    java.util.Map<Long, JsonArray> byPending = new java.util.HashMap<>();
+                    for (Row c : candidates) {
+                        byPending.computeIfAbsent(c.getLong("pending_id"), k -> new JsonArray())
+                            .add(new JsonObject()
+                                .put("id",            c.getLong("id"))
+                                .put("name",          c.getString("name"))
+                                .put("company",       c.getString("company"))
+                                .put("title",         c.getString("title"))
+                                .put("slug",          c.getString("slug"))
+                                .put("approvalStatus", c.getString("approval_status"))
+                                .put("country",       c.getString("country"))
+                                .put("state",         c.getString("state"))
+                                .put("city",          c.getString("city"))
+                                .put("logoUrl",       c.getString("company_logo_url"))
+                                .put("reviewsCount",  c.getInteger("reviews_count"))
+                                .put("overallRating", c.getValue("overall_rating"))
+                                /* How far the names are apart, so the queue can say "same
+                                   spelling" rather than only "similar". */
+                                .put("nameDistance",  c.getInteger("name_distance")));
+                    }
+                    return new Object[] { page, byPending };
+                });
+            })
+            .map(pair -> {
+                @SuppressWarnings("unchecked")
+                java.util.List<Row> rows = (java.util.List<Row>) ((Object[]) pair)[0];
+                @SuppressWarnings("unchecked")
+                java.util.Map<Long, JsonArray> byPending =
+                    (java.util.Map<Long, JsonArray>) ((Object[]) pair)[1];
                 JsonArray result = new JsonArray();
                 for (Row row : rows) {
                     result.add(new JsonObject()
+                        /* Empty where nothing resembles it, which is the common case. */
+                        .put("duplicateCandidates",
+                             byPending.getOrDefault(row.getLong("id"), new JsonArray()))
                         .put("id", row.getLong("id"))
                         .put("name", row.getString("name"))
                         .put("company", row.getString("company"))
@@ -275,6 +344,34 @@ public class AdminService {
                         .put("locationStreet", row.getString("location_street"))
                         .put("locationSource", row.getString("location_source"))
                         .put("titleUnlisted", row.getBoolean("title_unlisted"))
+                        /*
+                          WHAT THE MACHINE MADE OF IT, and null everywhere nothing has looked yet,
+                          which is every row until the flag is turned on.
+
+                          Sent as the queue's own fields rather than a nested object, so a client
+                          that does not know about any of this is unaffected - the same reason
+                          duplicateCandidates above is simply absent where there are none.
+                        */
+                        .put("autoReviewOutcome",   row.getString("auto_review_outcome"))
+                        .put("autoReviewedAt",      row.getOffsetDateTime("auto_reviewed_at") == null
+                                                    ? null
+                                                    : row.getOffsetDateTime("auto_reviewed_at").toString())
+                        .put("autoReviewVerdict",    row.getString("ar_verdict"))
+                        .put("autoReviewConfidence", row.getString("ar_confidence"))
+                        .put("autoReviewReason",     row.getString("ar_reason"))
+                        .put("autoReviewGate",       row.getString("ar_gate_reason"))
+                        .put("autoReviewModel",      row.getString("ar_model"))
+                        .put("autoReviewDuplicateOf", row.getLong("ar_duplicate_of"))
+                        /* What it looked at. A correction whose sources nobody can check
+                           is a correction nobody should accept. */
+                        .put("autoReviewEvidence",
+                             row.getValue("ar_evidence") == null
+                                 ? null
+                                 : new JsonObject(row.getValue("ar_evidence").toString()))
+                        .put("autoReviewCorrections",
+                             row.getValue("ar_corrections") == null
+                                 ? null
+                                 : new JsonObject(row.getValue("ar_corrections").toString()))
                     );
                 }
                 return new JsonObject().put("data", result).put("limit", limit).put("offset", offset);
@@ -410,7 +507,41 @@ public class AdminService {
     public Future<JsonObject> approvePendingManager(String auth0Id, long managerId, String resolveLogoFn,
                                                     String requestedSlug) {
         return requireAdmin(auth0Id)
-            .compose(adminId -> managerRepo.approve(managerId))
+            .compose(adminId -> applyApproval(managerId, resolveLogoFn, requestedSlug));
+    }
+
+    /**
+     * PUBLISHING A PENDING MANAGER, WITHOUT THE ADMIN CHECK IN FRONT OF IT.
+     *
+     * <h2>Why this is extracted rather than reimplemented</h2>
+     *
+     * <p>Approving does five things besides changing a status, and every one of them is load
+     * bearing:
+     *
+     * <ol>
+     *   <li>it reslugs the row out of the pending namespace, so the profile is not published on
+     *       a scaffolding slug;</li>
+     *   <li>it recalculates the rating, which the V89 trigger carries into
+     *       {@code company_stats_live};</li>
+     *   <li>it notifies the submitter, and deliberately NOT when {@code search_created_by_user_id}
+     *       is set, because telling somebody their search created a profile reveals the
+     *       capture;</li>
+     *   <li>it retires one seeded stand-in, now that a real profile has taken its place;</li>
+     *   <li>it resolves the company logo.</li>
+     * </ol>
+     *
+     * <p>Any caller that writes {@code UPDATE managers SET approval_status = 'approved'} instead
+     * skips all five and publishes a stale profile on a scaffolding slug. So there is exactly one
+     * implementation and both callers reach it: the admin endpoint through
+     * {@link #approvePendingManager}, which checks the actor first, and the automated pass, which
+     * has no actor to check.
+     *
+     * <p><b>It does not authorise anything.</b> The name says so and the caller owns it. The only
+     * legitimate second caller is a process the deployment has explicitly switched on.
+     */
+    public Future<JsonObject> applyApproval(long managerId, String resolveLogoFn,
+                                            String requestedSlug) {
+        return managerRepo.approve(managerId)
             .compose(opt -> {
                 if (opt.isEmpty()) return Future.failedFuture(ServiceException.notFound("Pending manager not found"));
                 Row row = opt.get();

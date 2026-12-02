@@ -9,7 +9,6 @@ import io.vertx.sqlclient.Tuple;
 
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
-import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
@@ -62,10 +61,12 @@ public final class RoleAwareSubmissionService {
     private final RatingOpportunityService opportunities;
     private final ReviewDisposition dispositions;
     /*
-      Stateless and takes its connection per call, so it is built here rather than injected, the
-      same way the applier builds one.
+      Built here for the same reason the manager repository is: stateless beyond the connection it
+      is handed per call, and threading it through every constructor overload would buy nothing. It validates a declaration and promotes a corpus place to a real
+      company_locations row, and it is the component every other contribution form already uses -
+      so an employment's location is resolved by the same rules as a review's or an interview's.
     */
-    private final LocationStatsProjector locationStats = new LocationStatsProjector();
+    private final DeclaredLocationResolver declaredLocations;
     private final boolean enabled;
 
     public RoleAwareSubmissionService(Pool db) {
@@ -96,6 +97,8 @@ public final class RoleAwareSubmissionService {
         this.opportunities = opportunities;
         this.dispositions = dispositions;
         this.managers = new org.werkpages.repository.ManagerRepository(db);
+        this.declaredLocations = new DeclaredLocationResolver(
+            new org.werkpages.repository.CompanyLocationRepository(db));
     }
 
     /**
@@ -122,8 +125,41 @@ public final class RoleAwareSubmissionService {
         UUID userId,
         double overall,
         double[] categories,
-        OffsetDateTime workedFrom
+        OffsetDateTime workedFrom,
+        /**
+         * Where the contributor said the job was, used ONLY when proposing an employment.
+         *
+         * <p>A selection takes its place off the role it names, because the record already knows
+         * and asking twice invites two answers to one question. A proposal has no record to read,
+         * so this is the only chance the answer gets to be written down - and it was dropped
+         * entirely before, leaving every newly proposed employment, and every rating inheriting
+         * from it, outside every location filter of its company.
+         *
+         * <p>{@link DeclaredLocation#NONE} when nothing was declared, which is a real answer.
+         */
+        DeclaredLocation declared,
+        /**
+         * A building picked out of the location corpus, which has no {@code company_locations} row
+         * until somebody chooses it. Promoted inside the submission's own transaction, so a
+         * submission that fails leaves no orphan location behind.
+         */
+        CorpusPlace corpusPlace
     ) {
+        /**
+         * The sixteen-field shape, for the callers that never had a location to give.
+         *
+         * <p>Every selection path is one of those by definition: it reads the place off the role.
+         */
+        public Submission(UUID proposalKey, long revision, long managerId, long companyId,
+                          String title, Long selectedRoleId, LocalDate startDate, LocalDate endDate,
+                          boolean periodKnown, Boolean stillThere, String managerCompany,
+                          String author, UUID userId, double overall, double[] categories,
+                          OffsetDateTime workedFrom) {
+            this(proposalKey, revision, managerId, companyId, title, selectedRoleId, startDate,
+                 endDate, periodKnown, stillThere, managerCompany, author, userId, overall,
+                 categories, workedFrom, DeclaredLocation.NONE, null);
+        }
+
         public boolean isSelection() { return selectedRoleId != null; }
         public boolean isAnonymous() { return userId == null; }
     }
@@ -398,13 +434,38 @@ public final class RoleAwareSubmissionService {
             .mapEmpty();
     }
 
+    /**
+     * Which employment this rating is about, and - when it is a new one - where it was.
+     *
+     * <h2>Why the place is resolved only on the proposal branch</h2>
+     *
+     * <p>A SELECTION names an employment we already hold, and that row already carries its own
+     * declared location. Reading the contributor's answer there would let the last person to rate
+     * a job quietly relocate it for everybody who had already rated it, which is a correction and
+     * belongs to the career editor and a moderator. So a selection is left alone entirely.
+     *
+     * <p>A PROPOSAL has no record to read. The form asks where the job was, and this is the only
+     * point at which that answer can be written down. It was not written down at all before: the
+     * columns went in null, the rating inherited null, and the contribution sat outside every
+     * country, state and city view of its company while the company-wide figure looked right.
+     *
+     * <p>Resolved INSIDE the submission's transaction, on {@code tx}, so that promoting a corpus
+     * place to a {@code company_locations} row commits with the rating or not at all. Resolving it
+     * on the pool beforehand would leave a building behind for a submission that failed.
+     *
+     * <p>Against {@code s.companyId()}, because a location is owned by exactly one company and the
+     * resolver refuses one belonging to another. That is the company this employment names.
+     */
     private Future<RoleClaimService.Resolution> resolve(SqlConnection tx, long claimId,
                                                         Submission s) {
-        return s.isSelection()
-            ? claims.resolveBySelection(tx, claimId, s.managerId(), s.companyId(),
-                                        s.selectedRoleId())
-            : claims.resolveByProposal(tx, claimId, s.managerId(), s.companyId(), s.title(),
-                                       s.startDate(), s.periodKnown());
+        if (s.isSelection()) {
+            return claims.resolveBySelection(tx, claimId, s.managerId(), s.companyId(),
+                                             s.selectedRoleId());
+        }
+        return declaredLocations.resolve(tx, s.declared(), s.corpusPlace(), s.companyId())
+            .compose(declared -> claims.resolveByProposal(tx, claimId, s.managerId(),
+                                                          s.companyId(), s.title(), s.startDate(),
+                                                          s.periodKnown(), declared));
     }
 
     /**
@@ -493,28 +554,27 @@ public final class RoleAwareSubmissionService {
                 .compose(ordinal -> claims.settle(tx, reviewId, dispositions)
                     .compose(live -> (live
                             /*
-                              THE LOCATION READ MODEL, WHICH THIS PATH NEVER MAINTAINED.
+                              THE PROJECTION IS NOT MAINTAINED HERE, AND MUST NOT BE.
 
                               `recalculate` keeps the manager's own cached average. The location
-                              figures are a different projection, and nothing here touched it - so
-                              a rating submitted through this path was missing from every location
-                              view of its company even once it was public, and only a full rebuild
-                              would ever have found it.
+                              figures are a different read table, and `claims.settle` above has
+                              already moved this rating's contribution into it: it goes through
+                              ReviewDisposition.set, which reads the contribution before the
+                              disposition changes and resyncs after, in this same transaction.
 
-                              An addition, hence an empty `before`: the row was inserted held, and
-                              a held rating is outside the projection's membership predicate, so
-                              there was nothing projected to subtract. Going through
-                              `resyncManagerReview` rather than applying facts directly means this
-                              reads membership with the same predicate the rebuild uses, which is
-                              the agreement section 21 asks for.
+                              So resyncing again here does not make the projection more correct, it
+                              counts the rating TWICE - `resyncManagerReview` with an empty
+                              `before` is a pure addition, not an idempotent recompute. It was
+                              added here anyway, and every location figure for a role-aware rating
+                              was double what it should have been: one rating in Kitchener read as
+                              two in Kitchener, two in Ontario, two in Canada and two company-wide.
 
-                              A rating that is still held projects nothing at all, correctly. What
-                              publishes it later is a moderator accepting the employment, and that
-                              path has its own projection to answer for.
+                              The regression tests are
+                              aPublishedSelectionCountsTowardEveryScopeItsEmploymentBelongsTo and
+                              anUnlocatedEmploymentDoesNotLendTheRatingTheManagersCountry, both of
+                              which asserted 1 and read 2.
                             */
                             ? recalculate(tx, s.managerId())
-                                .compose(v -> locationStats.resyncManagerReview(
-                                    tx, reviewId, Optional.empty()))
                             : Future.<Void>succeededFuture())
                         .compose(v -> live
                             ? Future.<String>succeededFuture(null)

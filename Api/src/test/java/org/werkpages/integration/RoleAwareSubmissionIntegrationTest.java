@@ -341,6 +341,172 @@ class RoleAwareSubmissionIntegrationTest {
         assertEquals(1, countRows("manager_location_stats_live"), "company-wide and nothing else");
     }
 
+
+    // -- the place a NEW employment is given ----------------------------------
+
+    /**
+     * AN EMPLOYMENT SOMEBODY IS ADDING IS WRITTEN WITH THE PLACE THEY DECLARED.
+     *
+     * <p>The two tests above read the place off a role we already hold, which is right: the record
+     * knows where the job was, so the form does not ask. <b>A role being PROPOSED is the opposite
+     * case.</b> There is no record to read, the form does ask, and the answer has to be written
+     * down or it is gone.
+     *
+     * <h2>What was wrong, and how far it reached</h2>
+     *
+     * <p>Nothing on this path stored it. {@code AddBoss.tsx} is the only submission in that file
+     * whose payload omitted {@code declaredPayload(workLocation)} - the three beside it all send
+     * it - so the answer never left the browser; {@code submitRoleAwareRating} read
+     * {@code country}/{@code state} only to stamp a path-3 manager row and never built a
+     * {@link org.werkpages.service.DeclaredLocation} at all; and {@code resolveByProposal} wrote a
+     * {@code career_history} row with all eight location columns null.
+     *
+     * <p>So the contributor was asked where they worked, told it had been accepted, and the
+     * employment was filed with no place. The rating then inherits from the role, which is correct
+     * and which is exactly what made it invisible: it inherited nothing. Every such rating counted
+     * company-wide and appeared in no country, state or city filter, and each number that WAS on
+     * screen looked entirely plausible, so nothing would have reported it.
+     *
+     * <p>Asserted on the role first and the rating second, because the role is where the fact
+     * belongs. A rating that carried a place its own employment did not would be the two-sources
+     * problem back again.
+     */
+    @Test
+    void anEmploymentBeingProposedIsWrittenWithThePlaceTheContributorDeclared() throws Exception {
+        insertUser("auth0|declared-proposal");
+
+        JsonObject out = await(managers.submitRoleAwareRating("auth0|declared-proposal",
+            kitchener(proposalBody("Yard Supervisor"))));
+
+        Row role = roleRow(out.getLong("roleId"));
+        assertEquals("Canada",    role.getString("declared_country"));
+        assertEquals("Ontario",   role.getString("declared_state"));
+        assertEquals("Kitchener", role.getString("declared_city"));
+        assertEquals("city",      role.getString("declared_precision"));
+        // Provenance, not decoration: a place picked off the corpus must not read like one typed.
+        assertEquals("corpus",    role.getString("declared_source"));
+
+        Row rating = reviewRow(UUID.fromString(out.getString("reviewId")));
+        assertEquals("Canada",    rating.getString("declared_country"));
+        assertEquals("Ontario",   rating.getString("declared_state"));
+        assertEquals("Kitchener", rating.getString("declared_city"));
+        assertEquals("city",      rating.getString("declared_precision"));
+    }
+
+    /**
+     * AND WHEN THE PERIOD IS UNKNOWN, which is a different statement.
+     *
+     * <p>{@code resolveByProposal} has two INSERTs, because an unknown period sits outside
+     * {@code career_unique_known_employment} and can never deduplicate. Both of them wrote no
+     * location, so fixing only the one with dates would leave half the path broken - and the half
+     * taken by every contributor who cannot remember when they started.
+     */
+    @Test
+    void anEmploymentWithAnUnknownPeriodIsLocatedToo() throws Exception {
+        insertUser("auth0|declared-undated");
+
+        JsonObject body = kitchener(proposalBody("Night Dispatcher"));
+        body.remove("startDate");
+        body.putNull("startDate");
+
+        JsonObject out = await(managers.submitRoleAwareRating("auth0|declared-undated", body));
+
+        Row role = roleRow(out.getLong("roleId"));
+        assertFalse(role.getBoolean("period_known"), "precondition: this is the undated branch");
+        assertEquals("Kitchener", role.getString("declared_city"));
+        assertEquals("city",      role.getString("declared_precision"));
+    }
+
+    /**
+     * A MANUALLY TYPED PLACE IS STORED AS ONE, with its words kept.
+     *
+     * <p>{@code career_history_manual_has_text} refuses a manual declaration with no text, so a
+     * path that stored the coarse fields and dropped {@code declared_text} would not merely lose
+     * the answer, it would fail the whole submission. The two columns travel together or neither
+     * does.
+     */
+    @Test
+    void aTypedPlaceKeepsItsOwnWordsAndSaysItIsUnverified() throws Exception {
+        insertUser("auth0|declared-manual");
+
+        JsonObject out = await(managers.submitRoleAwareRating("auth0|declared-manual",
+            proposalBody("Relief Driver")
+                .put("declaredCountry", "Canada")
+                .putNull("declaredState")
+                .putNull("declaredCity")
+                .put("declaredSource", "manual")
+                .put("declaredText", "the old depot off Victoria Street")));
+
+        Row role = roleRow(out.getLong("roleId"));
+        assertEquals("manual", role.getString("declared_source"));
+        assertEquals("the old depot off Victoria Street", role.getString("declared_text"));
+        assertEquals("Canada", role.getString("declared_country"));
+        assertNull(role.getString("declared_precision"),
+            "a typed answer claims no rung of the ladder, and must not be given one");
+    }
+
+    /**
+     * PATH 3 LOCATES THE EMPLOYMENT IT CREATES, not just the manager.
+     *
+     * <p>{@code submitRoleAwareRating} already passed {@code country} and {@code state} into the
+     * new manager row, so a path-3 submission looked located if you read {@code managers}. The
+     * employment it created in the same transaction had nothing, and the rating inherits from the
+     * employment - so the one place the value was needed was the one place it did not reach.
+     */
+    @Test
+    void proposingAManagerAlsoLocatesTheEmploymentCreatedWithThem() throws Exception {
+        insertUser("auth0|declared-path3");
+
+        JsonObject body = kitchener(pathThreeBody());
+        JsonObject out = await(managers.submitRoleAwareRating("auth0|declared-path3", body));
+
+        Row role = roleRow(out.getLong("roleId"));
+        assertEquals("Kitchener", role.getString("declared_city"));
+
+        Row rating = reviewRow(UUID.fromString(out.getString("reviewId")));
+        assertEquals("Kitchener", rating.getString("declared_city"));
+    }
+
+    /**
+     * SHARING AN EMPLOYMENT DOES NOT REWRITE WHERE IT WAS.
+     *
+     * <p>Two contributors who name the same employer, title and start date resolve to ONE
+     * {@code career_history} row - that is the deduplication {@code career_unique_known_employment}
+     * performs, and it is exact agreement on a key that identifies an employment episode by
+     * definition. The second contributor is therefore joining somebody else's record, and their
+     * location answer must not overwrite it.
+     *
+     * <p>Letting it would mean the last person to rate a job silently relocates it for everybody,
+     * including for every rating already filed under the old place. A disagreement about where a
+     * job was is a correction, and corrections go through the career editor and a moderator.
+     *
+     * <p>The second rating still inherits the row as it stands, so it is filed in Kitchener. That
+     * is not the answer they gave, and it is the right outcome: the employment they attached
+     * themselves to is the one we hold.
+     */
+    @Test
+    void joiningAnExistingEmploymentDoesNotMoveIt() throws Exception {
+        insertUser("auth0|declared-first");
+        insertUser("auth0|declared-second");
+
+        JsonObject first = await(managers.submitRoleAwareRating("auth0|declared-first",
+            kitchener(proposalBody("Shift Lead"))));
+        long role = first.getLong("roleId");
+
+        JsonObject second = await(managers.submitRoleAwareRating("auth0|declared-second",
+            proposalBody("Shift Lead")
+                .put("declaredCountry", "Canada")
+                .put("declaredState", "British Columbia")
+                .put("declaredCity", "Burnaby")
+                .put("declaredPrecision", "city")
+                .put("declaredSource", "corpus")));
+
+        assertEquals(role, second.getLong("roleId"),
+            "precondition: the same employment key resolves to one row");
+        assertEquals("Kitchener", roleRow(role).getString("declared_city"),
+            "the second contributor joined this employment; they did not relocate it");
+    }
+
     // -- the proposal path ----------------------------------------------------
 
     @Test
@@ -885,6 +1051,47 @@ class RoleAwareSubmissionIntegrationTest {
     }
 
     /** A path-3 body: no managerId and no selectedRoleId, which is what "none of these" sends. */
+/**
+     * Path 2: the manager exists, the employment does not and is being proposed.
+     *
+     * <p>Deliberately a BODY rather than a {@code Submission}, because the hole these tests cover
+     * started one layer above the service: the declared keys were dropped where the request is
+     * read, so a test that handed a ready-made Submission to the service would have passed
+     * throughout.
+     */
+    private JsonObject proposalBody(String title) {
+        return new JsonObject()
+            .put("firstName", "Dana")
+            .put("lastName", "Okafor")
+            .put("title", title)
+            .put("company", "Halverson Logistics")
+            .put("companyId", companyId)
+            .put("managerId", managerId)
+            .putNull("selectedRoleId")
+            .put("proposalKey", UUID.randomUUID().toString())
+            .put("revision", 1)
+            .put("startDate", "2023-03-01")
+            .putNull("endDate")
+            .put("stillThere", false)
+            .put("status", "active")
+            .put("country", "CA")
+            .put("author", "Anon Proposer")
+            .put("overallRating", 4.0)
+            .put("ratings", new JsonObject()
+                .put("communication", 4).put("support", 4).put("fairness", 4)
+                .put("leadership", 4).put("work_life_balance", 4));
+    }
+
+    /** One place, chosen from the corpus, in the keys {@code declaredPayload} actually sends. */
+    private JsonObject kitchener(JsonObject body) {
+        return body
+            .put("declaredCountry", "Canada")
+            .put("declaredState", "Ontario")
+            .put("declaredCity", "Kitchener")
+            .put("declaredPrecision", "city")
+            .put("declaredSource", "corpus");
+    }
+
     private JsonObject pathThreeBody() {
         return new JsonObject()
             .put("firstName", "Casey")

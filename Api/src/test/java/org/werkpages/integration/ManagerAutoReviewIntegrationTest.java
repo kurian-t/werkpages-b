@@ -1,0 +1,652 @@
+package org.werkpages.integration;
+
+import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+import io.vertx.pgclient.PgConnectOptions;
+import io.vertx.pgclient.PgPool;
+import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.Tuple;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.werkpages.repository.ManagerRepository;
+import org.werkpages.repository.MergeSuggestionsRepository;
+import org.werkpages.service.AnthropicClient;
+import org.werkpages.service.ManagerAutoReviewService;
+
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+/**
+ * THE AUTOMATED FIRST PASS, against a real database and a mocked model.
+ *
+ * <h2>What is under test, and what is not</h2>
+ *
+ * <p>Not the model's judgement. That is measured in shadow mode against decisions a person made,
+ * and no assertion here could stand in for it. What is under test is everything around the call:
+ * which submissions never reach it, what happens when it fails, and the rule that nothing is
+ * both corrected and published in the same step.
+ *
+ * <p>The client is mocked, so no test spends money. The pom keeps {@code ANTHROPIC_API_KEY} out
+ * of the test environment for the same reason: a metered allowance burned by a test run is not
+ * hypothetical here, it has happened.
+ *
+ * <h2>Why the fail-closed tests are the important ones</h2>
+ *
+ * <p>An automated approval is irreversible in the way that matters: a profile under a real
+ * person's name becomes public and starts attracting ratings. Every path that could end in one
+ * by accident - a timeout, an unreadable body, a verdict outside the enum, a famous name, an
+ * account the system distrusts - is asserted to leave the row exactly where it was.
+ */
+@Testcontainers
+class ManagerAutoReviewIntegrationTest {
+
+    @Container
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
+        .withDatabaseName("manager_auto_review")
+        .withUsername("test")
+        .withPassword("test");
+
+    static Pool                       pool;
+    static ManagerRepository          managers;
+    static MergeSuggestionsRepository suggestions;
+
+    long companyId;
+    UUID submitter;
+
+    @BeforeAll
+    static void setUpAll() {
+        Flyway.configure()
+            .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
+            .locations("classpath:db/migrations").load().migrate();
+        pool = PgPool.pool(new PgConnectOptions()
+            .setHost(postgres.getHost())
+            .setPort(postgres.getMappedPort(5432))
+            .setDatabase(postgres.getDatabaseName())
+            .setUser(postgres.getUsername())
+            .setPassword(postgres.getPassword()),
+            new PoolOptions().setMaxSize(5));
+        managers    = new ManagerRepository(pool);
+        suggestions = new MergeSuggestionsRepository(pool);
+    }
+
+    @AfterAll
+    static void tearDownAll() throws Exception {
+        if (pool != null) pool.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    @BeforeEach
+    void cleanDb() throws Exception {
+        await(pool.query("TRUNCATE notifications, manager_url_history, company_stats_live").execute());
+        await(pool.query("TRUNCATE manager_auto_reviews, merge_suggestions, high_profile_figures, "
+            + "manager_proof_challenges, banned_users, reviews, managers, users, companies CASCADE")
+            .execute());
+        companyId = insertCompany("Acme Logistics");
+        submitter = insertUser("auth0|mar-sub", "MarSub");
+    }
+
+    // ── fail closed ──────────────────────────────────────────────────────────
+
+    @Test
+    void anApiFailureRecordsAnErrorAndLeavesTheSubmissionWhereItWas() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList()))
+            .thenReturn(Future.failedFuture(new RuntimeException("Anthropic API error 529")));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("error", latestVerdict(id));
+        assertEquals("pending_approval", statusOf(id), "a failed call must never publish");
+        assertFalse(actedOn(id), "and must never claim to have done anything");
+        /*
+          The reason is kept. A path that spends money and leaves no trace of why it failed
+          cannot be debugged six weeks later, which is when anybody looks.
+        */
+        assertTrue(latestReason(id).contains("529"), latestReason(id));
+    }
+
+    @Test
+    void aVerdictOutsideTheEnumIsAnErrorRatherThanAGuess() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList()))
+            .thenReturn(Future.failedFuture(new IllegalStateException("verdict outside the enum: yes")));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("error", latestVerdict(id));
+        assertEquals("pending_approval", statusOf(id));
+    }
+
+    @Test
+    void theRowIsStampedEvenWhenTheCallFailed() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList()))
+            .thenReturn(Future.failedFuture(new RuntimeException("timeout")));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        /*
+          Otherwise the sweep picks the same row up every night for ever, paying each time. A
+          failure is a decision about this row and it is recorded as one.
+        */
+        assertNotNull(stampOf(id), "auto_reviewed_at is what stops the sweep retrying for ever");
+        assertEquals("error", outcomeOf(id));
+    }
+
+    // ── the hard gates, which the model never sees past ──────────────────────
+
+    @Test
+    void aHighProfileFigureIsNeverJudgedByTheModelAtAll() throws Exception {
+        long id = insertPending("Elon Musk");
+        await(pool.preparedQuery("INSERT INTO high_profile_figures (manager_id, note) VALUES ($1,'test')")
+            .execute(Tuple.of(id)));
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("gated", latestVerdict(id));
+        assertEquals("high_profile_figure", latestGate(id));
+        assertEquals("pending_approval", statusOf(id));
+        /*
+          NOT CALLED. The proof-of-work system owns this case, and asking the model about it
+          would both spend a token on a decision already made and invite it to disagree.
+        */
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    @Test
+    void aSubmissionWithNoEmployerIsGated() throws Exception {
+        long id = await(pool.preparedQuery(
+                "INSERT INTO managers (name, company, company_id, title, status, approval_status,"
+              + " overall_rating, reviews_count, category_averages, slug, submitted_by) "
+              + "VALUES ('Dale Winterbourne','Acme Logistics',NULL,'Manager','active',"
+              + "'pending_approval',0,0,'{}'::jsonb,$1,$2) RETURNING id")
+            .execute(Tuple.of("no-company-" + UUID.randomUUID(), submitter))
+            .map(rs -> rs.iterator().next().getLong("id")));
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        /*
+          Over the 12-per-day company cap the capture path saves with a null company. A manager
+          with no company entity has nothing to attach ratings to and must not publish.
+        */
+        assertEquals("no_company", latestGate(id));
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    @Test
+    void anAccountTheSystemDistrustsIsGated() throws Exception {
+        await(pool.preparedQuery("UPDATE users SET confidence = 30 WHERE id = $1")
+            .execute(Tuple.of(submitter)));
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("submitter_confidence_below_watch", latestGate(id));
+    }
+
+    @Test
+    void aBannedSubmitterIsGated() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        // banned_by is TEXT - who banned them, recorded as a name rather than a foreign key.
+        await(pool.preparedQuery(
+                "INSERT INTO banned_users (user_id, reason, banned_by) VALUES ($1,'test','admin')")
+            .execute(Tuple.of(submitter)));
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("submitter_banned", latestGate(id));
+    }
+
+    @Test
+    void anEmailAddressInTheNameIsGatedWithoutAskingAnybody() throws Exception {
+        long id = insertPending("dale@acme.com");
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        // A privacy leak rather than a matter of judgement, so it is decided in SQL.
+        assertEquals("name_contains_contact_details", latestGate(id));
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    @Test
+    void anOrdinaryNameWithAnApostropheOrAnAccentIsNotGated() throws Exception {
+        /*
+          THE GUARD ON THE JUNK GATE. A rule that reads "mostly letters" is one bad regex away
+          from refusing every name with a diacritic, and the people it would refuse are exactly
+          the ones least able to tell that it happened. Two were already caught this way: the
+          Unicode property syntax PostgreSQL rejects outright, and a control-character range
+          that matched any name containing a 'u'.
+        */
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Reads fine.",
+                new JsonObject(), "high", 700, 120, "claude-haiku-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        for (String name : List.of("Zoë O'Brien", "José Ñuñez", "Anne-Marie Dubois")) {
+            long id = insertPending(name);
+            await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+            assertNull(latestGate(id), name + " must not be gated");
+            assertEquals("approve", latestVerdict(id), name);
+        }
+    }
+
+    // ── the rule that keeps corrections away from publication ────────────────
+
+    @Test
+    void aCAPITALISATIONFixIsAppliedAndTheRowStillApproves() throws Exception {
+        /*
+          THE RULE THAT WAS WRONG, AND WHY.
+
+          The first version held any row the model would change at all, on the reasoning that a
+          correction is an uncertainty signal. True of substantive changes; false of "jon baker"
+          to "Jon Baker", and holding those made MORE work for the one person this exists to
+          help. Reported as exactly that.
+
+          The distinction is not whether the model can be trusted, it is whether code can check
+          the answer. Normalise both sides and compare: equal means the correction is a
+          re-spelling of what somebody already typed, so there is no room in it for invented
+          information. The model does this better than a casing rule would - McDonald, O'Brien,
+          van der Berg - and the check means its being wrong cannot matter.
+        */
+        long id = insertPending("jon baker");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Nothing found online. Ordinary name, real employer, plausible title.",
+                new JsonObject().put("name", new JsonObject().put("from", "jon baker")
+                                                             .put("to", "Jon Baker")),
+                "medium", 700, 140, "claude-sonnet-5-5", 2, "none",
+                new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.DUPLICATES).review(id));
+
+        assertEquals("approve", latestVerdict(id), "a casing fix is not a reason to involve a human");
+        assertEquals("Jon Baker", nameOf(id), "and it is applied");
+    }
+
+    @Test
+    void aCosmeticFixIsNotAppliedInShadowMode() throws Exception {
+        long id = insertPending("jon baker");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Nothing found online. Ordinary.",
+                new JsonObject().put("name", new JsonObject().put("from", "jon baker")
+                                                             .put("to", "Jon Baker")),
+                "medium", 700, 140, "claude-sonnet-5-5", 2, "none",
+                new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("jon baker", nameOf(id), "shadow judges and touches nothing");
+    }
+
+    @Test
+    void aSUBSTANTIVEChangeStillHoldsTheWholeRow() throws Exception {
+        long id = insertPending("Jon Baker");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Corroborated online: a John Baker.",
+                new JsonObject().put("name", new JsonObject().put("from", "Jon Baker")
+                                                             .put("to", "John Baker")),
+                "medium", 700, 140, "claude-sonnet-5-5", 2, "none",
+                new JsonObject().put("corroboration", "a John Baker at that employer"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.DUPLICATES).review(id));
+
+        /*
+          "Jon" to "John" ADDS a letter that was not in the submission, so it is information
+          from outside and a person has to accept it, however plausible the page looked.
+        */
+        assertEquals("hold", latestVerdict(id));
+        assertEquals("Jon Baker", nameOf(id), "nothing substantive is applied automatically");
+    }
+
+    @Test
+    void theCosmeticCheckIsNotFooledByAnAddedWord() {
+        assertTrue(ManagerAutoReviewService.isCosmetic("jon baker", "Jon Baker"));
+        assertTrue(ManagerAutoReviewService.isCosmetic("Jon  Baker ", "Jon Baker"));
+        assertFalse(ManagerAutoReviewService.isCosmetic("Jon Baker", "John Baker"));
+        assertFalse(ManagerAutoReviewService.isCosmetic("Jon Baker", "Jon Baker Jr"));
+        assertFalse(ManagerAutoReviewService.isCosmetic("Acme", "Acme Logistics"));
+        assertFalse(ManagerAutoReviewService.isCosmetic("Jon Baker", ""));
+        assertFalse(ManagerAutoReviewService.isCosmetic(null, "Jon Baker"));
+    }
+
+    @Test
+    void aCleanApprovalRecordsTheModelAndThePromptThatProducedIt() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Plausible throughout.",
+                new JsonObject(), "high", 712, 96, "claude-haiku-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        Row audit = latest(id);
+        assertEquals("approve", audit.getString("verdict"));
+        assertEquals("claude-haiku-5-5", audit.getString("model"));
+        assertEquals(1, audit.getInteger("prompt_version"),
+            "a prompt edit changes every decision after it and nothing else would record it");
+        assertEquals(712, audit.getInteger("input_tokens"));
+        assertEquals("pending_approval", statusOf(id),
+            "SHADOW judges and does not act, which is how this ships");
+        assertFalse(audit.getBoolean("acted"));
+    }
+
+    // ── duplicates ───────────────────────────────────────────────────────────
+
+    @Test
+    void aDuplicateRaisesOneSuggestionAndPublishesNothing() throws Exception {
+        long live    = insertApproved("Dale Winterbourne", 6);
+        long pending = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("duplicate", "Same person, same employer.",
+                new JsonObject(), "high", 740, 110, "claude-haiku-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.DUPLICATES).review(pending));
+
+        assertEquals("duplicate", latestVerdict(pending));
+        assertEquals(live, latest(pending).getLong("duplicate_of"),
+            "the id comes from the candidate list, never parsed out of the model's prose");
+        assertEquals("pending_approval", statusOf(pending), "a merge is a person's decision");
+        assertEquals(1, countSuggestions(), "exactly one, and the pair is ordered a < b");
+    }
+
+    @Test
+    void aDuplicateVerdictThatNamesNoOneIsAHold() throws Exception {
+        insertApproved("Dale Winterbourne", 6);
+        insertApproved("Dale Winterbourn", 3);
+        long pending = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("duplicate", "One of these is the same person.",
+                new JsonObject(), "low", 760, 120, "claude-haiku-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.DUPLICATES).review(pending));
+
+        /*
+          "One of these three" is not a decision anybody can act on, and guessing which would
+          point a merge at an id the model never chose.
+        */
+        assertEquals("hold", latestVerdict(pending));
+        assertEquals(0, countSuggestions());
+    }
+
+    @Test
+    void shadowModeRaisesNoSuggestionEither() throws Exception {
+        insertApproved("Dale Winterbourne", 6);
+        long pending = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("duplicate", "Same person.",
+                new JsonObject(), "high", 700, 100, "claude-haiku-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(pending));
+
+        assertEquals("duplicate", latestVerdict(pending), "it still records what it thought");
+        assertEquals(0, countSuggestions(), "and still does nothing at all");
+        assertFalse(actedOn(pending));
+    }
+
+    // ── junk is marked, never rejected ───────────────────────────────────────
+
+    @Test
+    void junkIsMarkedAndNothingIsDoneAboutIt() throws Exception {
+        long id = insertPending("asdkjh234234");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("junk", "Keyboard noise, not a name.",
+                new JsonObject(), "high", 690, 80, "claude-sonnet-5-5", 1, "none", new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL,
+                      mock(org.werkpages.service.AdminService.class)).review(id));
+
+        /*
+          FULL MODE, AND IT STILL DOES NOTHING. Rejecting a manager as junk debits the
+          submitter's confidence, and an account below the watch threshold has its NEXT
+          submission held - so an automatic rejection penalises a real person on a model's
+          say-so and the penalty compounds where nobody is looking. The machine marks; the
+          human rejects.
+        */
+        assertEquals("junk", latestVerdict(id));
+        assertEquals("junk", outcomeOf(id));
+        assertEquals("pending_approval", statusOf(id), "nothing was rejected");
+        assertFalse(actedOn(id), "and nothing claims to have acted");
+    }
+
+    @Test
+    void aModelDeclineIsRecordedAsSuchRatherThanAsAParseFailure() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.failedFuture(
+            new AnthropicClient.ModelDeclinedException(
+                "The model declined to judge this submission (general_harms)")));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        /*
+          This job's input contains abuse by definition, so a safety decline is an ordinary
+          event. It arrives as HTTP 200 with stop_reason "refusal", not as an error, and
+          "the model would not look at this" is a more useful line in the queue than a parse
+          failure would be.
+        */
+        assertEquals("error", latestVerdict(id));
+        assertTrue(latestReason(id).contains("declined"), latestReason(id));
+        assertEquals("pending_approval", statusOf(id));
+    }
+
+    // ── publication is gated on corroboration ───────────────────────────────
+
+    @Test
+    void aCORROBORATEDSubmissionPublishesWithoutAHuman() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(admin.applyApproval(anyLong(), any(), any()))
+            .thenReturn(Future.succeededFuture(new JsonObject()));
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Corroborated online: the company site lists them as Depot Manager.",
+                new JsonObject(), "high", 900, 160, "claude-sonnet-5-5", 3, "corroborated",
+                new JsonObject().put("corroboration", "company site"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
+
+        assertEquals("approve", latestVerdict(id));
+        assertTrue(actedOn(id), "a page stood behind it, so it published");
+        verify(admin).applyApproval(eq(id), any(), any());
+    }
+
+    @Test
+    void anUNCORROBORATEDSubmissionGoesToTheQueueEvenInFullMode() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Nothing found online. Ordinary name, real employer, plausible title.",
+                new JsonObject(), "high", 820, 130, "claude-sonnet-5-5", 3, "none",
+                new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
+
+        /*
+          THE PRODUCT RULE. Publishing a real person's name without anybody looking needs
+          either evidence or a person behind it, and plausibility is neither. "Nothing found"
+          is the ordinary answer and carries no suspicion - most managers are not public
+          figures, and the sites that would list them are excluded by their own terms - it
+          simply means a human decides this one.
+        */
+        assertEquals("hold", latestVerdict(id));
+        assertEquals("pending_approval", statusOf(id));
+        assertTrue(latestReason(id).contains("nothing public was found"), latestReason(id));
+        verify(admin, never()).applyApproval(anyLong(), any(), any());
+    }
+
+    @Test
+    void corroborationWithLowConfidenceStillDoesNotPublish() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Corroborated online: possibly the same person on a conference page.",
+                new JsonObject(), "low", 880, 150, "claude-sonnet-5-5", 3, "corroborated",
+                new JsonObject().put("corroboration", "a conference page, uncertain"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
+
+        // The two have to agree. A page it is unsure about is a page it should not publish on.
+        assertEquals("hold", latestVerdict(id));
+        verify(admin, never()).applyApproval(anyLong(), any(), any());
+    }
+
+    @Test
+    void partialCorroborationDoesNotPublishAndSaysWhy() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Partly corroborated: the employer is real, the person is not listed.",
+                new JsonObject(), "medium", 860, 140, "claude-sonnet-5-5", 3, "partly",
+                new JsonObject().put("corroboration", "employer only"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
+
+        assertEquals("hold", latestVerdict(id));
+        assertTrue(latestReason(id).contains("only part of it"), latestReason(id));
+    }
+
+    // ── the mode that must not start ─────────────────────────────────────────
+
+    @Test
+    void fullModeWithoutTheRealApprovalPathRefusesToConstruct() {
+        AnthropicClient client = mock(AnthropicClient.class);
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+            () -> service(client, ManagerAutoReviewService.Mode.FULL));
+        /*
+          Publishing has to go through the real approval path, which reslugs, recalculates,
+          notifies, retires a seed and resolves a logo. A mode that silently did none of that
+          would be the worst outcome: it looks on and publishes nothing.
+        */
+        assertTrue(e.getMessage().contains("needs the real approval path"), e.getMessage());
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────────
+
+    private ManagerAutoReviewService service(AnthropicClient client,
+                                             ManagerAutoReviewService.Mode mode) {
+        return new ManagerAutoReviewService(pool, managers, suggestions, client, mode);
+    }
+
+    private ManagerAutoReviewService service(AnthropicClient client,
+                                             ManagerAutoReviewService.Mode mode,
+                                             org.werkpages.service.AdminService admin) {
+        return new ManagerAutoReviewService(pool, managers, suggestions, client, mode, admin);
+    }
+
+    private Row latest(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT * FROM manager_auto_reviews WHERE manager_id = $1 "
+              + "ORDER BY created_at DESC, id DESC LIMIT 1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().hasNext() ? rs.iterator().next() : null));
+    }
+
+    private String latestVerdict(long id) throws Exception { return latest(id).getString("verdict"); }
+    private String latestGate(long id)    throws Exception { return latest(id).getString("gate_reason"); }
+    private String latestReason(long id)  throws Exception { return latest(id).getString("reason"); }
+    private boolean actedOn(long id)      throws Exception { return latest(id).getBoolean("acted"); }
+
+    private JsonObject latestCorrections(long id) throws Exception {
+        Object raw = latest(id).getValue("corrections");
+        return raw == null ? new JsonObject() : new JsonObject(raw.toString());
+    }
+
+    private String nameOf(long id) throws Exception {
+        return await(pool.preparedQuery("SELECT name FROM managers WHERE id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getString("name")));
+    }
+
+    private String statusOf(long id) throws Exception {
+        return await(pool.preparedQuery("SELECT approval_status FROM managers WHERE id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getString("approval_status")));
+    }
+
+    private String outcomeOf(long id) throws Exception {
+        return await(pool.preparedQuery("SELECT auto_review_outcome FROM managers WHERE id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getString("auto_review_outcome")));
+    }
+
+    private Object stampOf(long id) throws Exception {
+        return await(pool.preparedQuery("SELECT auto_reviewed_at FROM managers WHERE id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getValue("auto_reviewed_at")));
+    }
+
+    private int countSuggestions() throws Exception {
+        return await(pool.query("SELECT COUNT(*)::int AS c FROM merge_suggestions").execute()
+            .map(rs -> rs.iterator().next().getInteger("c")));
+    }
+
+    private long insertCompany(String name) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO companies (name, slug, status) VALUES ($1,$2,'ghost') RETURNING id")
+            .execute(Tuple.of(name, name.toLowerCase().replace(' ', '-')))
+            .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
+    private UUID insertUser(String auth0Id, String username) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO users (auth0_id, email, username) VALUES ($1,$2,$3) RETURNING id")
+            .execute(Tuple.of(auth0Id, username + "@test.com", username))
+            .map(rs -> rs.iterator().next().getUUID("id")));
+    }
+
+    private long insertPending(String name) throws Exception {
+        return insertManager(name, "pending_approval", 0);
+    }
+
+    private long insertApproved(String name, int reviews) throws Exception {
+        return insertManager(name, "approved", reviews);
+    }
+
+    private long insertManager(String name, String status, int reviews) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO managers (name, company, company_id, title, status, approval_status,"
+              + " overall_rating, reviews_count, category_averages, slug, country, submitted_by) "
+              + "VALUES ($1,'Acme Logistics',$2,'Manager','active',$3,0,$4,'{}'::jsonb,$5,'CA',$6) "
+              + "RETURNING id")
+            .execute(Tuple.of(name, companyId, status, reviews,
+                              "m-" + UUID.randomUUID().toString().substring(0, 12), submitter))
+            .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
+    private static <T> T await(Future<T> future) throws Exception {
+        return future.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+    }
+}

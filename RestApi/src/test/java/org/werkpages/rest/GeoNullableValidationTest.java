@@ -320,7 +320,88 @@ class GeoNullableValidationTest {
         assertEquals(200, post("/api/managers/rate-with-role", body));
     }
 
+    /**
+     * THE PLACE A PROPOSED EMPLOYMENT WAS HELD, through the validator.
+     *
+     * <p>These keys reach the router before they reach any service, so a missing
+     * {@code nullable: true} on one of them 400s the submission in production while every service
+     * and integration test stays green. That is the exact shape of the /find break, and it is why
+     * this lives at the router.
+     *
+     * <p>A corpus answer sends coarse fields and a precision; the state and city are null for a
+     * country-level answer, which is a legitimate thing for somebody to say.
+     */
+    @Test
+    void rateWithRole_declaredCorpusLocation_passesValidation() throws Exception {
+        JsonObject body = validRoleAwareSubmission()
+            .put("managerId", 101).putNull("selectedRoleId").put("startDate", "2022-05")
+            .put("declaredCountry", "Canada")
+            .put("declaredState", "Ontario")
+            .put("declaredCity", "Kitchener")
+            .put("declaredPrecision", "city")
+            .put("declaredSource", "corpus")
+            .putNull("declaredText")
+            .putNull("companyLocationId")
+            .putNull("corpusPlace");
+        assertEquals(200, post("/api/managers/rate-with-role", body));
+    }
+
+    /** A country-only answer: state and city are genuinely null, not omitted by accident. */
+    @Test
+    void rateWithRole_declaredCountryOnly_passesValidation() throws Exception {
+        JsonObject body = validRoleAwareSubmission()
+            .put("managerId", 101).putNull("selectedRoleId")
+            .put("declaredCountry", "Canada")
+            .putNull("declaredState").putNull("declaredCity")
+            .put("declaredPrecision", "country")
+            .put("declaredSource", "corpus");
+        assertEquals(200, post("/api/managers/rate-with-role", body));
+    }
+
+    /** A typed answer carries its words and NO precision, which the schema must allow. */
+    @Test
+    void rateWithRole_declaredManualLocation_passesValidation() throws Exception {
+        JsonObject body = validRoleAwareSubmission()
+            .put("managerId", 101).putNull("selectedRoleId")
+            .put("declaredCountry", "Canada")
+            .putNull("declaredState").putNull("declaredCity")
+            .putNull("declaredPrecision")
+            .put("declaredSource", "manual")
+            .put("declaredText", "the old depot off Victoria Street");
+        assertEquals(200, post("/api/managers/rate-with-role", body));
+    }
+
+    /** A building picked from the corpus, which has no company_locations id until submit. */
+    @Test
+    void rateWithRole_corpusPlaceAtExactPrecision_passesValidation() throws Exception {
+        JsonObject body = validRoleAwareSubmission()
+            .put("managerId", 101).putNull("selectedRoleId")
+            .put("declaredPrecision", "exact")
+            .put("declaredSource", "corpus")
+            .putNull("companyLocationId")
+            .put("corpusPlace", new JsonObject()
+                .put("sourcePlaceId", "osm:node/1234")
+                .put("name", "Halverson Depot")
+                .putNull("brandName")
+                .put("street", "41 Victoria Street North")
+                .put("city", "Kitchener")
+                .put("stateCode", "ON")
+                .put("countryCode", "CA")
+                .putNull("postalCode"));
+        assertEquals(200, post("/api/managers/rate-with-role", body));
+    }
+
     // Negative controls.
+
+    /**
+     * A precision outside the ladder is refused, so a typo cannot be stored as a rung nothing
+     * reads. The enum is the only thing enforcing this at the edge.
+     */
+    @Test
+    void rateWithRole_unknownDeclaredPrecision_isRejected() throws Exception {
+        JsonObject body = validRoleAwareSubmission().put("declaredPrecision", "neighbourhood");
+        assertEquals(400, post("/api/managers/rate-with-role", body));
+    }
 
     @Test
     void rateWithRole_missingRatings_isRejected() throws Exception {

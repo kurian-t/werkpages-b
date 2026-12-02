@@ -610,9 +610,33 @@ public class ManagerRepository {
                         AND NOT EXISTS (SELECT 1 FROM job_titles jt
                                          WHERE jt.match_key = m.title_normalized)) AS title_unlisted,
                        m.country, m.state, m.city, m.company_location_id, m.location_source,
-                       loc.display_name AS location_name, loc.street AS location_street
+                       loc.display_name AS location_name, loc.street AS location_street,
+                       -- WHAT THE AUTOMATED PASS MADE OF IT, kept for ever and readable here.
+                       --
+                       -- A ghost is published with no review at all, so "has anything looked at
+                       -- this, and what did it conclude" is a question about a LIVE profile and
+                       -- not only about a queued one. The audit is append-only, so this is the
+                       -- verdict as it stood when it was made, whatever has happened since.
+                       m.auto_review_outcome, m.auto_reviewed_at,
+                       ar.verdict       AS ar_verdict,
+                       ar.confidence    AS ar_confidence,
+                       ar.corroboration AS ar_corroboration,
+                       ar.reason        AS ar_reason,
+                       ar.gate_reason   AS ar_gate_reason,
+                       ar.corrections   AS ar_corrections,
+                       ar.evidence      AS ar_evidence,
+                       ar.duplicate_of  AS ar_duplicate_of,
+                       ar.model         AS ar_model
                 FROM managers m
                 LEFT JOIN company_locations loc ON loc.id = m.company_location_id
+                LEFT JOIN LATERAL (
+                    SELECT verdict, confidence, corroboration, reason, gate_reason, corrections,
+                           evidence, duplicate_of, model
+                      FROM manager_auto_reviews
+                     WHERE manager_id = m.id
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1
+                ) ar ON TRUE
                 WHERE m.approval_status = 'ghost'
                 ORDER BY m.created_at DESC
                 LIMIT $1 OFFSET $2
@@ -630,6 +654,132 @@ public class ManagerRepository {
             .map(rows -> rows.iterator().hasNext()
                 ? Optional.of(rows.iterator().next())
                 : Optional.empty());
+    }
+
+    /**
+     * LIVE MANAGERS THAT LOOK LIKE THE PENDING ONES, so the queue can say "this may already exist".
+     *
+     * <h2>Why it is here rather than left to the admin</h2>
+     *
+     * <p>Deciding a pending row meant leaving the queue for the merge tab, searching for the
+     * existing manager by hand, merging, and navigating back. The system already holds everything
+     * needed to make that offer: the same name-distance predicate
+     * {@code MergeSuggestionsRepository.findCandidatePairs} runs on live pairs, pointed at one
+     * pending row instead.
+     *
+     * <h2>The predicate, and why it is not looser</h2>
+     *
+     * <p>Within two edits of the name AND the same employer, by company id where both have one and
+     * by trimmed lower-cased name otherwise. Two edits catches the spellings that actually recur
+     * (Jon/John, a doubled consonant, a missing accent) without reaching unrelated people, and the
+     * employer match is what stops every John Smith in the country being offered as a candidate.
+     *
+     * <p><b>It offers, it never decides.</b> A candidate here means a person should look, which is
+     * the opposite of the live pair query's purpose. Nothing is written, nothing is hidden, and a
+     * pending row with candidates is still approvable as its own person in one press.
+     *
+     * <h2>One query for the whole page</h2>
+     *
+     * <p>Batched on the ids rather than called per row. The queue renders ten to fifty rows and a
+     * per-row call would be the N+1 that section 28 names, on a screen that is already the slowest
+     * in the admin.
+     *
+     * @param pendingIds the ids on the page, in any order
+     * @return rows carrying {@code pending_id} plus the candidate's own columns, best match first
+     */
+    public Future<RowSet<Row>> findLiveLookalikes(java.util.List<Long> pendingIds) {
+        if (pendingIds == null || pendingIds.isEmpty()) {
+            return db.preparedQuery("SELECT 1 WHERE false").execute();
+        }
+        return db.preparedQuery("""
+                SELECT a.id            AS pending_id,
+                       b.id            AS id,
+                       b.name          AS name,
+                       b.company       AS company,
+                       b.title         AS title,
+                       b.slug          AS slug,
+                       b.approval_status,
+                       b.country, b.state, b.city,
+                       b.company_logo_url,
+                       COALESCE(b.reviews_count, 0) AS reviews_count,
+                       b.overall_rating,
+                       levenshtein(LOWER(a.name), LOWER(b.name)) AS name_distance
+                  FROM managers a
+                  JOIN managers b
+                    ON b.id <> a.id
+                   AND b.approval_status IN ('approved', 'ghost')
+                   AND levenshtein(LOWER(a.name), LOWER(b.name)) <= 2
+                   AND (
+                         (a.company_id IS NOT NULL AND b.company_id = a.company_id)
+                      OR LOWER(BTRIM(COALESCE(b.company, ''))) = LOWER(BTRIM(COALESCE(a.company, '')))
+                      /*
+                        A MISTYPED EMPLOYER IS STILL THE SAME EMPLOYER.
+
+                        An exact match missed the commonest real duplicate in the local queue:
+                        "Bob Burgers" at IB beside "Bob Burgers" at IBM. Two characters apart,
+                        plainly one person, and invisible to a predicate that wanted the company
+                        id or the string.
+
+                        Widened only here, where the cost of being wrong is one extra suggestion
+                        a human reads and dismisses. Nothing merges on this, and the automated
+                        pass never acts on a duplicate at all; so the asymmetry runs the right
+                        way, and missing a duplicate is worse than offering a poor one.
+
+                        Two forms, both cheap and both conservative: within two edits, or one
+                        name is a prefix of the other with at least three characters, which is
+                        "IBM" against "IBM Canada" and not "I" against everything.
+                      */
+                      OR (
+                           BTRIM(COALESCE(a.company, '')) <> ''
+                       AND BTRIM(COALESCE(b.company, '')) <> ''
+                       AND (
+                             levenshtein(LOWER(BTRIM(a.company)), LOWER(BTRIM(b.company))) <= 2
+                          OR (LENGTH(BTRIM(a.company)) >= 3
+                              AND LOWER(BTRIM(b.company)) LIKE LOWER(BTRIM(a.company)) || '%')
+                          OR (LENGTH(BTRIM(b.company)) >= 3
+                              AND LOWER(BTRIM(a.company)) LIKE LOWER(BTRIM(b.company)) || '%')
+                           )
+                         )
+                       )
+                 WHERE a.id = ANY($1)
+                   -- An employer neither row names is not a match on employer. Without this, two
+                   -- rows with no company at all join on '' = '' and every nameless pending row
+                   -- offers every other one as a duplicate.
+                   AND COALESCE(BTRIM(a.company), '') <> ''
+                 ORDER BY a.id,
+                          levenshtein(LOWER(a.name), LOWER(b.name)),
+                          COALESCE(b.reviews_count, 0) DESC,
+                          b.id
+                """)
+            .execute(Tuple.of(pendingIds.toArray(new Long[0])));
+    }
+
+    /**
+     * Managers nothing has judged yet, oldest first.
+     *
+     * <p>Pending AND live. A ghost is already published, so a verdict on one can only raise a
+     * flag for a person to read; that is still worth having, because today nothing looks at a
+     * ghost at all. {@code auto_reviewed_at IS NULL} is the whole predicate and the partial
+     * index V121 adds is on exactly it, so the query reads the unjudged tail rather than the
+     * table.
+     *
+     * <p>Rejected rows are left out: nobody is going to publish one, so judging it spends money
+     * to answer a question with no consequence.
+     */
+    public Future<java.util.List<Long>> findAwaitingAutoReview(int limit) {
+        return db.preparedQuery("""
+                SELECT id FROM managers
+                 WHERE auto_reviewed_at IS NULL
+                   AND approval_status IN ('pending_approval', 'approved', 'ghost')
+                 ORDER BY created_at
+                 LIMIT $1
+                """)
+            .execute(Tuple.of(limit))
+            .map(rows -> {
+                java.util.List<Long> out = new java.util.ArrayList<>();
+                for (Row r : rows) out.add(r.getLong("id"));
+                return out;
+            });
     }
 
     public Future<RowSet<Row>> findPendingForAdmin(int limit, int offset) {
@@ -653,8 +803,28 @@ public class ManagerRepository {
                        -- anything recorded the question.
                        (m.title_normalized IS NOT NULL
                         AND NOT EXISTS (SELECT 1 FROM job_titles jt
-                                         WHERE jt.match_key = m.title_normalized)) AS title_unlisted
+                                         WHERE jt.match_key = m.title_normalized)) AS title_unlisted,
+                       -- WHAT THE AUTOMATED PASS MADE OF IT, so the queue can say why a row is
+                       -- sitting here rather than leaving an admin to guess. The LATEST verdict
+                       -- only: an earlier one is history, and the audit table keeps it.
+                       m.auto_review_outcome, m.auto_reviewed_at,
+                       ar.verdict      AS ar_verdict,
+                       ar.confidence   AS ar_confidence,
+                       ar.reason       AS ar_reason,
+                       ar.gate_reason  AS ar_gate_reason,
+                       ar.corrections  AS ar_corrections,
+                       ar.evidence     AS ar_evidence,
+                       ar.duplicate_of AS ar_duplicate_of,
+                       ar.model        AS ar_model
                 FROM managers m
+                LEFT JOIN LATERAL (
+                    SELECT verdict, confidence, reason, gate_reason, corrections, evidence,
+                           duplicate_of, model
+                      FROM manager_auto_reviews
+                     WHERE manager_id = m.id
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1
+                ) ar ON TRUE
                 LEFT JOIN users u ON u.id = m.submitted_by
                 LEFT JOIN company_locations loc ON loc.id = m.company_location_id
                 WHERE m.approval_status = 'pending_approval'

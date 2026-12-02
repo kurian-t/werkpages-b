@@ -6610,7 +6610,7 @@ public class ManagerService {
                         final String fState2 = trimmedState;
                         final String fCity2  = trimmedCity;
                         return companyRepo.resolve(companyIdSafe, company, null, resolvedLogoUrl)
-                            .compose(cRow -> managerRepo.createSearchPending(
+                            .compose(cRow -> createSearchPending(
                                 fullName, company, title, country,
                                 fState2, fCity2, resolvedLogoUrl, cRow.getLong("id"), userId))
                             .map(row -> new JsonObject()
@@ -6633,7 +6633,7 @@ public class ManagerService {
                         final String fStateL = trimmedState;
                         final String fCityL  = trimmedCity;
                         return companyRepo.resolve(companyIdSafe, company, null, resolvedLogoUrl)
-                            .compose(cRow -> managerRepo.createSearchPending(
+                            .compose(cRow -> createSearchPending(
                                 fullName, company, title, country,
                                 fStateL, fCityL, resolvedLogoUrl, cRow.getLong("id"), userId))
                             .map(row -> new JsonObject()
@@ -6681,7 +6681,7 @@ public class ManagerService {
                                 .compose(mine -> mine.isPresent()
                                     ? managerRepo.refineCapturedCompany(
                                           mine.get(), company, cRow.getLong("id"))
-                                    : managerRepo.createSearchPending(
+                                    : createSearchPending(
                                           fullName, company, title, country,
                                           fState3, fCity3, resolvedLogoUrl,
                                           cRow.getLong("id"), userId).mapEmpty()))
@@ -7571,11 +7571,57 @@ public class ManagerService {
     */
 
     /** Creates a pending_approval manager — goes to the admin queue with no seed review. */
+    /**
+     * A SEARCH-CREATED PENDING ROW, and the automated first pass over it.
+     *
+     * <h2>What changed here, and what deliberately did not</h2>
+     *
+     * <p>Three call sites wrote through {@code managerRepo} directly and now come through this
+     * one wrapper, so the pass has somewhere to hang. Nothing about the search changed: which
+     * creator runs, what status is written, whether a tile renders and whether the ghost slot is
+     * spent are all decided before this is reached, and this returns the row it was given
+     * untouched. Section 41's invariant is unaffected - a tile is still only rendered for a row
+     * the profile page will serve, because the row is not modified at all.
+     *
+     * <h2>Fire and forget, and it must stay that way</h2>
+     *
+     * <p>The future is deliberately not chained into the response. A search must not wait on a
+     * metered API call, and an outage at that API must not be able to fail a search: the sweep
+     * picks up anything this misses, which is what {@code auto_reviewed_at IS NULL} is for.
+     */
     private Future<Row> createSearchPending(
             String fullName, String company, String title, String country,
             String state, String city, String resolvedLogoUrl, Long companyId, UUID userId) {
         return managerRepo.createSearchPending(fullName, company, title, country,
-                state, city, resolvedLogoUrl, companyId, userId);
+                state, city, resolvedLogoUrl, companyId, userId)
+            .map(row -> {
+                reviewInBackground(row);
+                return row;
+            });
+    }
+
+    /** Null unless the deployment switched the pass on. See {@link #withAutoReview}. */
+    private ManagerAutoReviewService autoReview;
+
+    /** Wires in the automated first pass. Chainable, like the sweep's own wiring. */
+    public ManagerService withAutoReview(ManagerAutoReviewService service) {
+        this.autoReview = service;
+        return this;
+    }
+
+    /**
+     * Judge a freshly written row without anybody waiting for the answer.
+     *
+     * <p>Every failure is swallowed on purpose. This runs beside a write that has already
+     * succeeded and a search that has already been answered; there is nothing left for an error
+     * to usefully fail.
+     */
+    private void reviewInBackground(Row row) {
+        if (autoReview == null || row == null || !ManagerAutoReviewService.enabled()) return;
+        Long id = row.getLong("id");
+        if (id == null) return;
+        autoReview.review(id).onFailure(err ->
+            System.out.println("\u00b7 auto review failed for new manager " + id + ": " + err));
     }
 
     /** Mirrors the frontend generateUsername() format: AdjectiveAnimal + 10–99 */
@@ -7974,7 +8020,31 @@ public class ManagerService {
                         proposalKey, revision, subjectId, resolvedCompanyId, title,
                         selectedRoleId,
                         startDate, endDate, periodKnown, stillThere,
-                        company, author, userId, overall, categories, workedFrom);
+                        company, author, userId, overall, categories, workedFrom,
+                        /*
+                          WHERE THEY SAID THE JOB WAS, read from the declared keys and nowhere
+                          else.
+
+                          It is used only when the employment is being PROPOSED - a selection takes
+                          its place off the role it names - and the resolver inside the submission
+                          decides that, not this line.
+
+                          NOT body.getString("country"). Those are the observed keys that
+                          GeoUtils.stampGeo writes from a Cloudflare header, and the declared /
+                          observed split is what makes it impossible for a header to reach a
+                          displayed field. They are read separately below, for the manager row on
+                          path 3, and they are a different fact.
+
+                          This was missing entirely. The form asked, the browser sent the answer on
+                          three of its four payloads, and nothing here read it - so a proposed
+                          employment was stored with no place at all, and every rating inheriting
+                          from it was absent from every location view of its company while the
+                          company-wide number looked correct.
+                        */
+                        DeclaredLocation.fromBody(body),
+                        // The WHOLE body: fromBody reads "corpusPlace" out of it itself, so handing
+                        // it the inner object yields null and loses the building they picked.
+                        CorpusPlace.fromBody(body));
 
                 if (managerId == null) {
                     /*

@@ -415,19 +415,33 @@ public final class RoleClaimService {
      * <p>The date is stored as midnight UTC rather than cast with the session's zone, so the
      * generated {@code start_day} reads back the same calendar day it was typed as.
      */
+    /**
+     * @param declared where the contributor said this employment was, or
+     *                 {@link DeclaredLocation#NONE} when they said nothing. Written onto the row
+     *                 this creates, because an employment owns its own place and the rating
+     *                 inherits it from here. <b>Never applied to a row that already exists</b>:
+     *                 see the {@code DO NOTHING} branch below.
+     */
     public Future<Resolution> resolveByProposal(SqlConnection tx, long claimId, long managerId,
                                                 long companyId, String title, LocalDate startDate,
-                                                boolean periodKnown) {
+                                                boolean periodKnown, DeclaredLocation declared) {
+        DeclaredLocation place = declared == null ? DeclaredLocation.NONE : declared;
         if (!periodKnown) {
             return tx.preparedQuery("""
                     INSERT INTO career_history
                       (manager_id, company_id, company, title, start_date, period_known,
-                       source, state)
-                    SELECT $1, $2, c.name, $3, NULL, FALSE, 'contributor', 'proposed'
+                       source, state,
+                       declared_country, declared_state, declared_city, declared_precision,
+                       company_location_id, declared_source, declared_text)
+                    SELECT $1, $2, c.name, $3, NULL, FALSE, 'contributor', 'proposed',
+                           $4, $5, $6, $7, $8, $9, $10
                       FROM companies c WHERE c.id = $2
                     RETURNING id
                     """)
-                .execute(Tuple.of(managerId, companyId, title))
+                .execute(Tuple.of(managerId, companyId, title)
+                    .addString(place.country()).addString(place.state()).addString(place.city())
+                    .addString(place.precision()).addValue(place.companyLocationId())
+                    .addString(place.source()).addString(place.text()))
                 .map(rs -> rs.iterator().next().getLong("id"))
                 .compose(roleId -> link(tx, claimId, roleId, "created")
                     .compose(v -> raiseIfAnythingResembles(tx, claimId, roleId, managerId,
@@ -437,18 +451,34 @@ public final class RoleClaimService {
             return Future.failedFuture(new IllegalArgumentException(
                 "A known period needs a start date."));
         }
+        /*
+          DO NOTHING, NOT DO UPDATE, AND THE LOCATION IS WHY IT MATTERS MORE NOW.
+
+          A conflict here means this exact employment episode is already recorded, so this
+          contributor is JOINING somebody else's row. Updating it would let the most recent person
+          to rate a job silently relocate it - for themselves and for every rating already filed
+          under the old place, since each one inherited its location from this row at the moment it
+          was written. A disagreement about where a job was is a correction, and corrections go
+          through the career editor and a moderator.
+        */
         return tx.preparedQuery("""
                 INSERT INTO career_history
-                  (manager_id, company_id, company, title, start_date, period_known, source, state)
+                  (manager_id, company_id, company, title, start_date, period_known, source, state,
+                   declared_country, declared_state, declared_city, declared_precision,
+                   company_location_id, declared_source, declared_text)
                 SELECT $1, $2, c.name, $3, ($4::date)::timestamp AT TIME ZONE 'UTC',
-                       TRUE, 'contributor', 'proposed'
+                       TRUE, 'contributor', 'proposed',
+                       $5, $6, $7, $8, $9, $10, $11
                   FROM companies c WHERE c.id = $2
                 ON CONFLICT (manager_id, company_id, title_key, start_day)
                   WHERE period_known AND state IN ('proposed','accepted')
                   DO NOTHING
                 RETURNING id
                 """)
-            .execute(Tuple.of(managerId, companyId, title, startDate))
+            .execute(Tuple.of(managerId, companyId, title, startDate)
+                .addString(place.country()).addString(place.state()).addString(place.city())
+                .addString(place.precision()).addValue(place.companyLocationId())
+                .addString(place.source()).addString(place.text()))
             .compose(rs -> {
                 if (rs.rowCount() == 1) {
                     long roleId = rs.iterator().next().getLong("id");

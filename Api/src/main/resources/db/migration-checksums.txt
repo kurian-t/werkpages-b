@@ -151,3 +151,4 @@ V117__plausible_bylines_on_company_and_interview_ratings.sql  1785157953
 V118__attribute_the_legacy_ratings_v113_never_reached.sql  1676127772
 V119__canonicalize_stored_job_titles.sql  -1454920177
 V120__house_job_title_on_write.sql  1210761225
+V121__manager_auto_review.sql  -1247721720

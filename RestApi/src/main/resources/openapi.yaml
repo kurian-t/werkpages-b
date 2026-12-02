@@ -2454,6 +2454,68 @@ paths:
                 state:
                   type: string
                   nullable: true
+                # WHERE THE JOB WAS, used only when the employment is being proposed. A
+                # selectedRoleId names an employment that already carries its own place, and a
+                # contributor joining it must not relocate it.
+                #
+                # Declared keys, never the observed country/state above: those are what
+                # GeoUtils.stampGeo writes from a Cloudflare header, and keeping the two sets
+                # apart is what makes it impossible for a header to reach a displayed field.
+                #
+                # Declared here rather than left to additionalProperties because an omitted
+                # nullable on a geo field is how /find was broken before. Each one the client can
+                # send as null is marked nullable.
+                declaredCountry:
+                  type: string
+                  nullable: true
+                  description: Country the contributor confirmed for this employment.
+                declaredState:
+                  type: string
+                  nullable: true
+                declaredCity:
+                  type: string
+                  nullable: true
+                declaredPrecision:
+                  type: string
+                  nullable: true
+                  enum: [country, state, city, exact]
+                  description: >
+                    How specific the declaration is. Stated rather than inferred from which fields
+                    happen to be filled. Absent on a manual answer, which claims no rung.
+                declaredSource:
+                  type: string
+                  nullable: true
+                  enum: [corpus, manual]
+                  description: >
+                    Whether the place was chosen from the location corpus or typed. A typed answer
+                    corroborates nothing, and must not be stored as though somebody picked it.
+                declaredText:
+                  type: string
+                  nullable: true
+                  description: >
+                    The contributor's own words, required when declaredSource is manual. The
+                    career_history_manual_has_text constraint refuses a manual row without them.
+                companyLocationId:
+                  type: integer
+                  format: int64
+                  nullable: true
+                  description: An existing company_locations row, at exact precision.
+                corpusPlace:
+                  type: object
+                  nullable: true
+                  description: >
+                    A building chosen from the search corpus, which has no id yet. Sent instead of
+                    companyLocationId; promoted to a real location inside the submission's own
+                    transaction, so a submission that fails leaves no orphan behind.
+                  properties:
+                    sourcePlaceId: { type: string }
+                    name:          { type: string }
+                    brandName:     { type: string, nullable: true }
+                    street:        { type: string, nullable: true }
+                    city:          { type: string, nullable: true }
+                    stateCode:     { type: string, nullable: true }
+                    countryCode:   { type: string, nullable: true }
+                    postalCode:    { type: string, nullable: true }
                 author:
                   type: string
                   nullable: true
