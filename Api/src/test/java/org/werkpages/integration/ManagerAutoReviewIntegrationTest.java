@@ -631,7 +631,13 @@ class ManagerAutoReviewIntegrationTest {
         when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
             new AnthropicClient.AutoReviewVerdict("approve",
                 "Partly corroborated: the employer is real, the person is not listed.",
-                new JsonObject(), "medium", 860, 140, "claude-sonnet-5-5", 4, "partly",
+                /*
+                  HIGH, and it was medium when this test was written. Confidence is now the gate
+                  (see the test below), so medium here would hold for that reason and prove
+                  nothing about corroboration - which is the thing this test is about. The two
+                  conditions have to be separated or each one hides the other.
+                */
+                new JsonObject(), "high", 860, 140, "claude-sonnet-5-5", 4, "partly",
                 new JsonObject().put("corroboration", "employer only"))));
 
         await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
@@ -639,6 +645,39 @@ class ManagerAutoReviewIntegrationTest {
         assertEquals("approve", latestVerdict(id));
         assertTrue(actedOn(id));
         verify(admin).applyApproval(eq(id), any(), any());
+    }
+
+    /**
+     * MEDIUM CONFIDENCE HOLDS. Only high publishes.
+     *
+     * <p>Set on the operator's instruction after watching the first live pass: verdicts reading
+     * "looks fine, medium confidence" were about to publish, and "no objection" is not the same
+     * claim as "I am sure".
+     *
+     * <p>The prompt defines medium as "nothing found but entirely ordinary", which describes most
+     * submissions this system will ever see, so this is the main line rather than an edge case.
+     * It deliberately replaces the corroboration requirement that was removed earlier rather than
+     * reinstating it: what decides is how certain the model says it is, not whether the person
+     * happens to be findable online, because the sites that would list an ordinary manager are
+     * blocked from the search tool by their own terms.
+     */
+    @Test
+    void mediumConfidenceHoldsEvenWhenCorroborated() throws Exception {
+        long id = insertPending("Dale Winterbourne");
+        AnthropicClient client = mock(AnthropicClient.class);
+        org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve",
+                "Corroborated online: the company site lists them as Depot Manager.",
+                new JsonObject(), "medium", 870, 150, "claude-sonnet-5-5", 4, "corroborated",
+                new JsonObject().put("corroboration", "company site"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
+
+        assertEquals("hold", latestVerdict(id));
+        assertEquals("pending_approval", statusOf(id));
+        assertTrue(latestReason(id).contains("confidence was medium"), latestReason(id));
+        verify(admin, never()).applyApproval(anyLong(), any(), any());
     }
 
     // ── the mode that must not start ─────────────────────────────────────────

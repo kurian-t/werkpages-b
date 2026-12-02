@@ -396,12 +396,21 @@ public final class ManagerAutoReviewService {
           evidence is never evidence a submission is false, and that the verdict rests on
           plausibility; this code then overrode that for every submission it could not look up.
 
-          LOW CONFIDENCE STILL HOLDS, below. That one is the model's own statement that it is
-          unsure, which is a different thing from the internet being quiet about somebody.
+          ONLY HIGH CONFIDENCE PUBLISHES, below. That is the model's own statement about its own
+          certainty, which is a different thing from the internet being quiet about somebody: the
+          first is a reason to hold, the second is the ordinary case for an ordinary manager.
+
+          MEDIUM HOLDS TOO, on the operator's instruction. The prompt defines medium as "nothing
+          found but entirely ordinary", which is most submissions, so this is not a narrow
+          exception - it is the line between publishing what the model is sure about and
+          publishing what it merely has no objection to. Raising the bar here rather than
+          reinstating the corroboration requirement keeps the distinction the right way round:
+          what decides is how certain the model is, not whether the person happens to be
+          findable online.
         */
-        if (APPROVE.equals(finalVerdict) && mode == Mode.FULL && "low".equals(v.confidence())) {
+        if (APPROVE.equals(finalVerdict) && mode == Mode.FULL && !"high".equals(v.confidence())) {
             return record(managerId, subject, HOLD, null,
-                "Held for review: the model was not confident. " + finalReason,
+                "Held for review: confidence was " + v.confidence() + ", not high. " + finalReason,
                 corrections.isEmpty() ? null : corrections, v.confidence(), null, v);
         }
         if (APPROVE.equals(finalVerdict) && mode == Mode.FULL) {
