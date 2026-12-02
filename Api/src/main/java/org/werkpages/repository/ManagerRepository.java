@@ -3191,4 +3191,80 @@ public class ManagerRepository {
                 .execute(Tuple.of(name, company.trim(), title.trim(), adminId, companyId, slug))
                 .map(rows -> rows.iterator().next()));
     }
+
+    // ── the capture quota: how many pending managers one address may create ───
+
+    /**
+     * The domain tag mixed into the capture-quota address hash.
+     *
+     * <p>Distinct from the ghost-slot and company-quota tags so the three tables cannot be joined
+     * on the hash to follow one address between them, while each stays internally consistent.
+     */
+    private static final String CAPTURE_QUOTA_DOMAIN = "capture-quota:";
+
+    /**
+     * The configured hash salt, shared with the ghost-slot and company quotas.
+     *
+     * <p>Same variable and same development fallback: one deployment secret covers every address
+     * hash, and both backends must agree on it or the shared quota table splits in two.
+     */
+    private static String captureQuotaSalt() {
+        String configured = System.getenv("GHOST_SLOT_SALT");
+        return (configured == null || configured.isBlank()) ? "werkpages-ghost-slot" : configured;
+    }
+
+    /**
+     * The address, hashed, or null when there is no address to hash.
+     *
+     * <p>Null rather than a constant for an unidentifiable caller: bucketing every unknown address
+     * together would let one visitor exhaust the allowance for everybody we cannot identify, which
+     * on this path means silently refusing to record their searches.
+     */
+    private static String hashCaptureAddress(String clientIp) {
+        if (clientIp == null || clientIp.isBlank()) return null;
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            digest.update(captureQuotaSalt().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            digest.update(CAPTURE_QUOTA_DOMAIN.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(
+                digest.digest(clientIp.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+    }
+
+    /**
+     * How many pending managers this address has captured in the last 24 hours.
+     *
+     * <p>Zero for an address we cannot identify, which lets the capture proceed. That is the
+     * deliberate direction to fail on this path: the alternative refuses to record a real
+     * visitor's search because a header was missing, and a search that records nothing is
+     * indistinguishable to them from the site not working.
+     */
+    public Future<Long> countRecentCaptures(java.util.UUID userId, String clientIp) {
+        String hash = hashCaptureAddress(clientIp);
+        if (userId == null && hash == null) return Future.succeededFuture(0L);
+        return db.preparedQuery("SELECT manager_capture_count($1, $2, 24) AS used")
+            .execute(Tuple.of(userId, hash))
+            .map(rows -> rows.iterator().next().getLong("used"));
+    }
+
+    /**
+     * Records a capture against the quota.
+     *
+     * <p>Best effort, like {@code recordCompanyCreation}: the manager row is already written and a
+     * failure to record the quota must not fail the search. The consequence of losing one row here
+     * is one extra capture allowed, which is a far better outcome than an error on a path whose
+     * whole contract is to be invisible.
+     */
+    public Future<Void> recordCapture(java.util.UUID userId, String clientIp, Long managerId) {
+        String hash = hashCaptureAddress(clientIp);
+        if (userId == null && hash == null) return Future.succeededFuture();
+        return db.preparedQuery(
+                "INSERT INTO manager_capture_quota(user_id, ip_hash, manager_id) VALUES ($1, $2, $3)")
+            .execute(Tuple.of(userId, hash, managerId))
+            .map(rows -> (Void) null)
+            .otherwise((Void) null);
+    }
+
 }

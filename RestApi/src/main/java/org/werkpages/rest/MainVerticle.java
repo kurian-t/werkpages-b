@@ -308,7 +308,7 @@ public class MainVerticle extends AbstractVerticle {
                                 + ManagerAutoReviewService.configuredMode());
                         }
 
-                        new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
+                        MaintenanceSweep maintenanceSweep = new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
                                              proofChallengeRepo, confidenceRepo,
                                              new BrandfetchClient(vertx, brandfetchClientId))
                             .withResolver(new DomainResolver(vertx,
@@ -324,8 +324,16 @@ public class MainVerticle extends AbstractVerticle {
                             .withContributionDrafts(new org.werkpages.repository.ContributionDraftRepository(Database.getPool()))
                             // The catch-up pass over managers nothing has judged yet. A no-op
                             // when the flag is off, which is the default.
-                            .withAutoReview(autoReviewService)
-                            .schedule(vertx);
+                            .withAutoReview(autoReviewService);
+                        /*
+                          TWO TIMERS, deliberately. The daily one is housekeeping over expiries
+                          and retention; the five-minute one is the manager review queue, which
+                          people wait on. It was a step inside the daily sweep, so the queue only
+                          moved when somebody redeployed - a batch a minute after boot, then
+                          nothing for 24 hours, and a deploy reset the clock.
+                        */
+                        maintenanceSweep.schedule(vertx);
+                        maintenanceSweep.scheduleAutoReview(vertx);
 
                         // ── company_stats_live reconciliation (safety net — primary updates go
                         //    through updateCompanyStatsForManager/Company on each mutation) ──────

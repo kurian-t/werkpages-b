@@ -188,6 +188,90 @@ class MaintenanceSweepIntegrationTest {
      * <p>So the fixture now builds the row the sweep is actually for, the only way it can still
      * come about: written, then changed by an UPDATE, which the BEFORE INSERT trigger does not see.
      */
+    /**
+     * THE AUTO-REVIEW HAS ITS OWN TIMER, and the queue only moved on redeployments without it.
+     *
+     * <p>It used to be one step inside {@link MaintenanceSweep#runOnce}, which runs 60 seconds
+     * after boot and then once every 24 hours - and every deploy restarts the process and resets
+     * that clock. The visible symptom was a pending queue stuck at 140 that approved about ten
+     * each time the operator redeployed, which is precisely one daily batch of
+     * {@link MaintenanceSweep#AUTO_REVIEW_BATCH} seen from the outside.
+     *
+     * <p>Two assertions, because either half alone would pass while the feature stayed broken:
+     *
+     * <ol>
+     *   <li>{@code runOnce()} must NOT judge any more. If it still did, both timers would read the
+     *       same unjudged rows and judge them twice, paying the model twice for one verdict.</li>
+     *   <li>{@code scheduleAutoReview()} must judge. If the step were removed from the sweep and
+     *       the new timer were never wired, nothing would judge anything and every test here
+     *       would still pass.</li>
+     * </ol>
+     *
+     * <p>No model is called: the service is wired with a stub that records which ids it was asked
+     * about, which is the only thing this test is about. A real call would also cost money, and
+     * {@code ANTHROPIC_API_KEY} is kept out of test runs on purpose.
+     */
+    @Test
+    void theAutoReviewRunsOnItsOwnTimerAndNotInsideTheDailySweep() throws Exception {
+        long id = insertPlainPendingManager("Timer Subject");
+
+        /*
+          A REAL service with a mocked client, because ManagerAutoReviewService is final and
+          cannot be subclassed into a recorder. SHADOW so it records a verdict and acts on
+          nothing: what is under test is whether the timer reaches the row at all.
+        */
+        org.werkpages.service.AnthropicClient client =
+            org.mockito.Mockito.mock(org.werkpages.service.AnthropicClient.class);
+        org.mockito.Mockito.when(client.reviewManager(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyList()))
+            .thenReturn(Future.succeededFuture(
+                new org.werkpages.service.AnthropicClient.AutoReviewVerdict("approve",
+                    "Nothing found online. Ordinary.", new io.vertx.core.json.JsonObject(),
+                    "high", 100, 20, "claude-haiku-5-5", 4, "none",
+                    new io.vertx.core.json.JsonObject().put("corroboration", "nothing found"))));
+
+        org.werkpages.service.ManagerAutoReviewService reviewer =
+            new org.werkpages.service.ManagerAutoReviewService(pool, new ManagerRepository(pool),
+                new org.werkpages.repository.MergeSuggestionsRepository(pool), client,
+                org.werkpages.service.ManagerAutoReviewService.Mode.SHADOW);
+
+        MaintenanceSweep withReview = new MaintenanceSweep(
+                new ReviewRepository(pool), new ManagerRepository(pool), new CompanyRepository(pool),
+                new ProofChallengeRepository(pool), new ConfidenceRepository(pool))
+            .withAutoReview(reviewer);
+
+        // 1. the daily sweep leaves it alone
+        await(withReview.runOnce());
+        assertEquals(0, verdictsFor(id),
+            "runOnce must not judge: its timer is daily and would double-judge beside the new one");
+
+        // 2. its own timer judges it
+        withReview.scheduleAutoReview(vertx, 10, 60_000);
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (verdictsFor(id) == 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        assertEquals(1, verdictsFor(id), "scheduleAutoReview must pick up the unjudged row");
+    }
+
+    /** How many verdicts have been recorded against this manager. */
+    private int verdictsFor(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT count(*) AS n FROM manager_auto_reviews WHERE manager_id = $1")
+            .execute(Tuple.of(managerId)).map(rs -> rs.iterator().next().getInteger("n")));
+    }
+
+    /** A pending manager with nothing else attached, for the auto-review queue. */
+    private long insertPlainPendingManager(String name) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO managers(name,company,title,image,status,approval_status,"
+              + "overall_rating,reviews_count,category_averages) "
+              + "VALUES ($1,'TimerCo','Manager','img','active','pending_approval',0,0,'{}') "
+              + "RETURNING id")
+            .execute(Tuple.of(name)).map(rs -> rs.iterator().next().getLong("id")));
+    }
+
     private long insertManagerWithExpiredPlaceholder() throws Exception {
         long companyId = await(pool.preparedQuery(
                 "INSERT INTO companies(name,status,slug) VALUES ('SweepCo','ghost','sweepco') RETURNING id")

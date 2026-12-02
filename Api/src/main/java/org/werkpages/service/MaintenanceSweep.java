@@ -45,12 +45,47 @@ public class MaintenanceSweep {
     public static final long PERIOD_MS = 86_400_000L;
 
     /**
+     * How often the automated manager review looks for unjudged rows.
+     *
+     * <p><b>Minutes, not a day.</b> This pass used to be one step inside the daily sweep, so the
+     * pending queue only moved when somebody redeployed: the sweep fires a minute after boot and
+     * then not again for 24 hours, and every deploy resets that timer. The operator watched the
+     * queue sit at 140 and approve about ten per redeployment, which is exactly what a daily
+     * batch of {@link #AUTO_REVIEW_BATCH} looks like from the outside.
+     *
+     * <p>Five minutes with a batch of fifty clears a backlog of a few hundred within the hour and
+     * then costs almost nothing, because the query only returns rows with
+     * {@code auto_reviewed_at IS NULL} - in the steady state that is just whatever arrived since
+     * the last tick, and usually nothing at all. Overridable so the interval can be changed
+     * without a rebuild.
+     */
+    public static final long AUTO_REVIEW_PERIOD_MS = Long.parseLong(
+        Fields.env("MANAGER_AUTO_REVIEW_PERIOD_MS", "300000"));
+
+    /**
      * How many managers one night judges.
      *
      * <p>Small on purpose. A prompt that turns out to be wrong should be wrong about fifty rows
      * before anybody reads the first night's verdicts, not about the whole backlog.
      */
-    public static final int AUTO_REVIEW_BATCH = 50;
+    public static final int AUTO_REVIEW_BATCH =
+        Integer.parseInt(Fields.env("MANAGER_AUTO_REVIEW_BATCH", "50"));
+
+    /**
+     * How many reviews run at once inside one pass.
+     *
+     * <p>The pass used to be strictly sequential, which is what actually limited throughput: a
+     * batch of fifty ten-second calls is eight minutes, and the timer guard skips any tick that
+     * arrives while a pass is still running, so no interval could make the queue move faster than
+     * about one batch per ten minutes.
+     *
+     * <p>Eight rather than all fifty. Each review holds a connection and a model call with up to
+     * two web searches, and the point of a bounded batch is to be a bounded amount of work;
+     * unbounded fan-out would also be the fastest way to meet the API's own rate limits. Raise it
+     * with the environment variable if the backlog justifies it.
+     */
+    public static final int AUTO_REVIEW_CONCURRENCY =
+        Integer.parseInt(Fields.env("MANAGER_AUTO_REVIEW_CONCURRENCY", "8"));
 
     private final ReviewRepository         reviewRepo;
     private final ManagerRepository        managerRepo;
@@ -93,6 +128,10 @@ public class MaintenanceSweep {
      * never runs again until somebody notices. {@code CompanyStatsRebuilder} can use an advisory
      * lock safely because its work is one transaction; this is not.
      */
+    /** Guards the auto-review timer separately: it runs on its own schedule. */
+    private final java.util.concurrent.atomic.AtomicBoolean autoReviewRunning =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
     private final java.util.concurrent.atomic.AtomicBoolean running =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -144,6 +183,36 @@ public class MaintenanceSweep {
     /** Starts the sweep on its timer, with the production delays. */
     public void schedule(Vertx vertx) {
         schedule(vertx, INITIAL_DELAY_MS, PERIOD_MS);
+    }
+
+    /**
+     * Starts the automated manager review on its own, much shorter timer.
+     *
+     * <p>Separate from {@link #schedule} because the two have nothing in common but a class: the
+     * maintenance steps are daily housekeeping over expiries and retention, and this one is a
+     * queue that people are waiting on. Running the housekeeping every five minutes would be
+     * waste, and running this one daily was the defect.
+     *
+     * <p>Its own guard, so a slow pass skips its next tick rather than piling a second judge on
+     * top of itself - fifty model calls can easily outlast five minutes, and two passes at once
+     * would both read the same unjudged rows.
+     *
+     * <p>A no-op when the service is not wired or the flag is off, which
+     * {@link #autoReviewUnreviewedManagers} already checks.
+     */
+    public void scheduleAutoReview(Vertx vertx) {
+        scheduleAutoReview(vertx, INITIAL_DELAY_MS, AUTO_REVIEW_PERIOD_MS);
+    }
+
+    /** As above, with the delays given, which is what makes it testable. */
+    public void scheduleAutoReview(Vertx vertx, long initialDelayMs, long periodMs) {
+        vertx.setPeriodic(initialDelayMs, periodMs, timerId -> {
+            if (!autoReviewRunning.compareAndSet(false, true)) {
+                System.out.println("\u00b7 auto review still running, skipping this tick");
+                return;
+            }
+            autoReviewUnreviewedManagers().onComplete(ignored -> autoReviewRunning.set(false));
+        });
     }
 
     /**
@@ -256,7 +325,12 @@ public class MaintenanceSweep {
                 awardStandingCredit(),
                 refreshExpiredPlaceholders(),
                 checkEmploymentStatusDrift(),
-                autoReviewUnreviewedManagers(),
+                /*
+                  NOT autoReviewUnreviewedManagers(). It has its own timer now - see
+                  scheduleAutoReview - because a daily pass meant the queue only moved when
+                  somebody redeployed: one batch 60 seconds after boot, then nothing for 24 hours.
+                  Leaving it here as well would have the two timers judging the same rows.
+                */
                 resolveBrands()))
             .mapEmpty();
     }
@@ -290,22 +364,58 @@ public class MaintenanceSweep {
         }
         return managerRepo.findAwaitingAutoReview(AUTO_REVIEW_BATCH)
             .compose(ids -> {
-                Future<Void> chain = Future.succeededFuture();
-                for (Long id : ids) {
-                    chain = chain.compose(v -> autoReview.review(id)
-                        .<Void>mapEmpty()
-                        .recover(err -> {
-                            System.out.println("\u00b7 auto review failed for manager " + id + ": " + err);
-                            return Future.succeededFuture();
-                        }));
+                if (ids.isEmpty()) return Future.succeededFuture();
+                long startedAt = System.currentTimeMillis();
+                /*
+                  SEVERAL AT A TIME. This was one sequential chain - each compose waiting for the
+                  previous verdict - and that was the real throughput limit, not the batch size or
+                  the interval.
+
+                  Each review is a model call with up to two web searches behind it, so call it ten
+                  seconds. Fifty of those in series is over eight minutes, and because the timer
+                  guard skips a tick while a pass is still running, shortening the interval bought
+                  nothing: the queue moved about one batch per ten minutes however it was
+                  configured. The operator watched it approve a handful per restart and reasonably
+                  concluded the feature was broken.
+
+                  A fixed number in flight rather than all of them at once: fifty concurrent calls
+                  would be fifty connections and fifty pending web searches, and the point of a
+                  batch is to be a bounded amount of work. Eight at a time turns the same fifty from
+                  eight minutes into about a minute.
+
+                  Failures are swallowed per row exactly as before. One submission that fails must
+                  not end the pass, and `review` already records a failure as a decision.
+                */
+                java.util.Deque<Long> queue = new java.util.concurrent.ConcurrentLinkedDeque<>(ids);
+                java.util.List<Future<Void>> workers = new java.util.ArrayList<>();
+                for (int i = 0; i < Math.min(AUTO_REVIEW_CONCURRENCY, ids.size()); i++) {
+                    workers.add(drainAutoReviewQueue(queue));
                 }
-                return chain.map(v -> {
-                    if (!ids.isEmpty()) {
-                        System.out.println("\u00b7 auto review: judged " + ids.size() + " manager(s)");
-                    }
+                return Future.join(workers).<Void>mapEmpty().map(v -> {
+                    System.out.println("\u00b7 auto review: judged " + ids.size() + " manager(s) in "
+                        + ((System.currentTimeMillis() - startedAt) / 1000) + "s");
                     return null;
                 });
             });
+    }
+
+    /**
+     * One worker: takes ids off the shared queue until it is empty.
+     *
+     * <p>Recursive rather than a loop because each step is asynchronous. The queue is concurrent,
+     * so {@code pollFirst} either hands this worker an id nobody else has or returns null, and a
+     * row cannot be judged twice within a pass.
+     */
+    private Future<Void> drainAutoReviewQueue(java.util.Deque<Long> queue) {
+        Long id = queue.pollFirst();
+        if (id == null) return Future.succeededFuture();
+        return autoReview.review(id)
+            .<Void>mapEmpty()
+            .recover(err -> {
+                System.out.println("\u00b7 auto review failed for manager " + id + ": " + err);
+                return Future.succeededFuture();
+            })
+            .compose(v -> drainAutoReviewQueue(queue));
     }
 
     /**

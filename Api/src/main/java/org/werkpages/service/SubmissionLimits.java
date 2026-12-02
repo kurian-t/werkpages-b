@@ -47,6 +47,21 @@ public final class SubmissionLimits {
     public static final int DAILY_COMPANIES = 12;
 
     /**
+     * How many PENDING managers one address may capture by searching, per 24 hours.
+     *
+     * <p>Ten, matching {@link #DAILY_MANAGERS}, because it caps the same thing arriving by a
+     * different door: a manager row headed for the moderation queue. {@code DAILY_MANAGERS} counts
+     * per account and this path has no account, which is why it needed its own number rather than
+     * reusing that one - and why nothing bounded this path at all before 2026-12-02.
+     *
+     * <p>Generous on purpose. Ten unknown managers in a day is a person using the site heavily, not
+     * an attack, and the cost of being wrong here is invisible to them: over the cap the search
+     * still answers normally and simply records nothing, so a real user loses a queue entry they
+     * never knew existed. An attacker loses the ability to fill the queue.
+     */
+    public static final int DAILY_CAPTURES = 10;
+
+    /**
      * Interview experiences per day.
      *
      * Lower than the others deliberately: an interview review is about a company rather than a
