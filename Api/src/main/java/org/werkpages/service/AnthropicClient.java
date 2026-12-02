@@ -94,7 +94,7 @@ public class AnthropicClient {
      * happened. Without this, a drift in behaviour six weeks from now is indistinguishable from
      * a drift in the submissions.
      */
-    public static final int REVIEW_PROMPT_VERSION = 3;
+    public static final int REVIEW_PROMPT_VERSION = 4;
 
     /** How much room the verdict needs. {@link #MAX_TOKENS} is 100, which truncates this. */
     private static final int REVIEW_MAX_TOKENS = 2048;
@@ -246,6 +246,20 @@ public class AnthropicClient {
         with "from" and "to". Leave it empty when you would change nothing. Never propose a \
         correction that changes WHO the person is: a different name, a different employer or a \
         materially different seniority is a hold with the reason stated, not a correction.
+
+        A BLANK employer is the one exception, because it is a question rather than a change. \
+        When "employer" is empty, SEARCH FOR IT: a named person with a title and a location is \
+        often enough to find who they work for. If you find it, put it in "corrections" as \
+        "company" with "from" empty and "to" the organisation, name the page you found it on in \
+        "corroboration", and hold - every correction holds, and an employer nobody typed is \
+        exactly the kind a person should confirm. If you find nothing, hold and say the employer \
+        is missing. **Do not invent one.** A plausible-sounding employer you did not actually \
+        find on a page is the worst output this system can produce: it reads as a fact, a person \
+        accepts it, and a stranger's profile now names an employer nobody ever claimed.
+
+        An employer that IS named stays as it is. Filling in a blank is answering the question; \
+        replacing "Acme" with "Acme Logistics Inc" on a hunch is overwriting somebody's answer, \
+        and that remains a hold with your reason, not a correction.
 
         "reason" is one or two sentences a busy human reads to decide, and it MUST START with \
         what the search found. One of these three, in these words, then your own sentence:

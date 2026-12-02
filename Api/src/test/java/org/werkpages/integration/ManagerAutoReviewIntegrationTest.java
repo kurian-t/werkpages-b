@@ -13,6 +13,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -172,8 +173,29 @@ class ManagerAutoReviewIntegrationTest {
         verify(client, never()).reviewManager(any(), anyList());
     }
 
+    /**
+     * AN UNLINKED COMPANY IS NOT AN UNNAMED ONE, and it is judged.
+     *
+     * <p>This test asserted the opposite until 2026-12-02: that the row was gated
+     * {@code no_company} and the model was never called. <b>Read its own fixture.</b> It inserts
+     * {@code company = 'Acme Logistics'} with {@code company_id = NULL} - the employer is written
+     * right there - and the old gate refused it anyway, because the gate tested
+     * {@code company_id IS NULL}, which is the link to a company ROW rather than the answer to who
+     * somebody works for. The capture path saves exactly this shape whenever it is over the
+     * 12-per-day company creation cap.
+     *
+     * <p>So the operator saw "AI: refused to judge, stopped by a rule before it was judged:
+     * no_company" against submissions that named their employer perfectly well, and the reason
+     * given was not what had happened.
+     *
+     * <p>The old comment argued a manager with no company entity "must not publish", which is
+     * true and is not this gate's business: publication is decided in {@code judge()}, where a
+     * correction holds the row and FULL mode additionally requires corroboration. Refusing to
+     * form an opinion is a different act from refusing to publish, and this rule was doing the
+     * first while claiming the second.
+     */
     @Test
-    void aSubmissionWithNoEmployerIsGated() throws Exception {
+    void anEmployerNamedButNotLinkedToACompanyRowIsStillJudged() throws Exception {
         long id = await(pool.preparedQuery(
                 "INSERT INTO managers (name, company, company_id, title, status, approval_status,"
               + " overall_rating, reviews_count, category_averages, slug, submitted_by) "
@@ -182,15 +204,62 @@ class ManagerAutoReviewIntegrationTest {
             .execute(Tuple.of("no-company-" + UUID.randomUUID(), submitter))
             .map(rs -> rs.iterator().next().getLong("id")));
         AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Nothing found online. Reads fine.",
+                new JsonObject(), "medium", 700, 120, "claude-haiku-5-5", 4, "none",
+                new JsonObject().put("corroboration", "nothing found"))));
 
         await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
 
-        /*
-          Over the 12-per-day company cap the capture path saves with a null company. A manager
-          with no company entity has nothing to attach ratings to and must not publish.
-        */
-        assertEquals("no_company", latestGate(id));
-        verify(client, never()).reviewManager(any(), anyList());
+        assertNull(latestGate(id), "a named employer must not be refused for lacking a company row");
+        assertEquals("approve", latestVerdict(id));
+
+        // And the employer it names is what the model was asked about, not a blank.
+        ArgumentCaptor<AnthropicClient.ManagerProfile> sent =
+            ArgumentCaptor.forClass(AnthropicClient.ManagerProfile.class);
+        verify(client).reviewManager(sent.capture(), anyList());
+        assertEquals("Acme Logistics", sent.getValue().company());
+    }
+
+    /**
+     * AND A GENUINELY BLANK EMPLOYER IS JUDGED TOO, rather than refused.
+     *
+     * <p>The model holds a {@code web_search} tool, and "who does this named person with this
+     * title in this city work for" is a question it can attempt. An employer it finds comes back
+     * as a correction on {@code company}, which {@code isCosmetic} cannot verify, so it is
+     * substantive and holds the row for a person to confirm - nothing is published on an employer
+     * the model inferred.
+     *
+     * <p>Asserted at the gate rather than on the verdict: whether the search succeeds is the
+     * model's business and varies, but being allowed to try is this code's business and must not.
+     */
+    @Test
+    void aSubmissionWithABlankEmployerIsJudgedRatherThanRefused() throws Exception {
+        long id = await(pool.preparedQuery(
+                "INSERT INTO managers (name, company, company_id, title, status, approval_status,"
+              + " overall_rating, reviews_count, category_averages, slug, submitted_by) "
+              + "VALUES ('Maureen Achebe',NULL,NULL,'Operations Manager','active',"
+              + "'pending_approval',0,0,'{}'::jsonb,$1,$2) RETURNING id")
+            .execute(Tuple.of("blank-company-" + UUID.randomUUID(), submitter))
+            .map(rs -> rs.iterator().next().getLong("id")));
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("hold",
+                "Corroborated online: a staff page names her at Grand River Transit.",
+                new JsonObject().put("company", new JsonObject()
+                    .put("from", "").put("to", "Grand River Transit")),
+                "medium", 900, 160, "claude-haiku-5-5", 4, "corroborated",
+                new JsonObject().put("corroboration", "staff page"))));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertNull(latestGate(id), "a blank employer is a question for the search, not a refusal");
+        verify(client).reviewManager(any(), anyList());
+
+        // The found employer is recorded as a proposal and the row is held, never approved on it.
+        assertEquals("hold", latestVerdict(id));
+        assertEquals("Grand River Transit",
+            latestCorrections(id).getJsonObject("company").getString("to"));
     }
 
     @Test

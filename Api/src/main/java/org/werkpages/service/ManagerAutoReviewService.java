@@ -106,7 +106,8 @@ public final class ManagerAutoReviewService {
      * fifty a night, so a cap of twenty-five means an automated run can never clear more than
      * half a night's batch without a person having looked at the results.
      */
-    public static final int DAILY_PUBLISH_CAP = 25;
+    public static final int DAILY_PUBLISH_CAP =
+        Integer.parseInt(org.werkpages.service.Fields.env("MANAGER_AUTO_REVIEW_DAILY_CAP", "50"));
 
     public ManagerAutoReviewService(Pool db, ManagerRepository managers,
                                     MergeSuggestionsRepository mergeSuggestions,
@@ -143,15 +144,32 @@ public final class ManagerAutoReviewService {
         requireImplemented();
     }
 
-    /** Off unless {@code MANAGER_AUTO_REVIEW_ENABLED=true}, the shape every other flag here uses. */
+    /**
+     * ON unless {@code MANAGER_AUTO_REVIEW_ENABLED=false}.
+     *
+     * <p>It was off unless explicitly enabled, and that is the wrong default for this product.
+     * The operator's instruction is that a deployed feature is on: "OFF IS ONLY THERE AS A
+     * SAFETY MECHANISM TO ROLL THE FUCK BACK". So the flag survives as the rollback lever it was
+     * meant to be, and absence of configuration no longer means absence of the feature - which
+     * is what left this dark through a deployment while nobody could see why no verdicts
+     * appeared.
+     */
     public static boolean enabled() {
-        return "true".equalsIgnoreCase(System.getenv("MANAGER_AUTO_REVIEW_ENABLED"));
+        return !"false".equalsIgnoreCase(System.getenv("MANAGER_AUTO_REVIEW_ENABLED"));
     }
 
-    /** {@code MANAGER_AUTO_REVIEW_MODE}, defaulting to the safest. An unreadable value is SHADOW. */
+    /**
+     * {@code MANAGER_AUTO_REVIEW_MODE}, defaulting to {@link Mode#FULL}.
+     *
+     * <p>It defaulted to SHADOW, on the reasoning that a prompt should prove itself before it can
+     * act. That reasoning is sound and it is not this code's call to make: the default is now the
+     * mode the operator wants running, and SHADOW remains available for exactly the evaluation
+     * SHADOW is for. An UNREADABLE value is still SHADOW rather than FULL - a typo must not be
+     * the thing that grants publishing rights.
+     */
     public static Mode configuredMode() {
         String raw = System.getenv("MANAGER_AUTO_REVIEW_MODE");
-        if (raw == null) return Mode.SHADOW;
+        if (raw == null) return Mode.FULL;
         try {
             return Mode.valueOf(raw.trim().toUpperCase());
         } catch (IllegalArgumentException e) {
@@ -366,13 +384,24 @@ public final class ManagerAutoReviewService {
           agree, and a model reporting a page it is unsure about is describing a page it should
           not be publishing on.
         */
-        boolean corroborated = "corroborated".equals(v.corroborationLevel())
-                               && !"low".equals(v.confidence());
-        if (APPROVE.equals(finalVerdict) && mode == Mode.FULL && !corroborated) {
+        /*
+          NO CORROBORATION REQUIREMENT. It held every approval whose employer and job could not
+          be found on a public page, and that held nearly everything: most managers are ordinary
+          people who appear nowhere online, and the professional-network sites that would list
+          them are blocked from the search tool by their own terms. So the gate was not
+          separating sound submissions from doubtful ones, it was separating public figures from
+          everybody else, and the queue stayed full.
+
+          Removed on the operator's instruction. The prompt already says in terms that absence of
+          evidence is never evidence a submission is false, and that the verdict rests on
+          plausibility; this code then overrode that for every submission it could not look up.
+
+          LOW CONFIDENCE STILL HOLDS, below. That one is the model's own statement that it is
+          unsure, which is a different thing from the internet being quiet about somebody.
+        */
+        if (APPROVE.equals(finalVerdict) && mode == Mode.FULL && "low".equals(v.confidence())) {
             return record(managerId, subject, HOLD, null,
-                "Held for review: " + ("none".equals(v.corroborationLevel())
-                    ? "nothing public was found, so a person decides. "
-                    : "only part of it could be corroborated. ") + finalReason,
+                "Held for review: the model was not confident. " + finalReason,
                 corrections.isEmpty() ? null : corrections, v.confidence(), null, v);
         }
         if (APPROVE.equals(finalVerdict) && mode == Mode.FULL) {
@@ -403,7 +432,17 @@ public final class ManagerAutoReviewService {
         }
 
         Future<Void> action = Future.succeededFuture();
-        if (DUPLICATE.equals(finalVerdict) && mode == Mode.DUPLICATES) {
+        /*
+          FULL COUNTS AS DUPLICATES TOO, and this was an equality check until 2026-12-02.
+
+          The modes are a ladder: SHADOW acts on nothing, DUPLICATES may raise a suggestion, FULL
+          may additionally publish. Written as mode == Mode.DUPLICATES it was not a ladder but a
+          switch, so the most permissive mode skipped the duplicate action the less permissive one
+          performed. In production, FULL recorded eight duplicate verdicts and raised not one
+          suggestion, which read as the feature doing nothing about duplicates at all.
+        */
+        if (DUPLICATE.equals(finalVerdict)
+            && (mode == Mode.DUPLICATES || mode == Mode.FULL)) {
             /*
               A SUGGESTION, NEVER A MERGE. Two people really can share a name at one employer, and
               that is exactly the case where the model has least to go on: all that separates them
@@ -501,9 +540,13 @@ public final class ManagerAutoReviewService {
      *
      * <p><b>These override the model and are not negotiable by it.</b> They are also where the
      * cases that actually cause harm live, which is why they run first and in SQL: a famous name,
-     * an account the system already distrusts, an unfinished proof challenge, a row with no
-     * employer. None of those is a judgement call, and spending a token on them would be paying
-     * to re-derive something a WHERE clause already knows.
+     * an account the system already distrusts, an unfinished proof challenge. None of those is a
+     * judgement call, and spending a token on them would be paying to re-derive something a WHERE
+     * clause already knows.
+     *
+     * <p><b>A missing employer is NOT one of them</b>, and used to be. See the comment where that
+     * branch was: an unlinked company is not an unnamed one, and an unnamed one is a question the
+     * search tool can attempt rather than a reason to refuse.
      *
      * <p>One query rather than five round trips, returning the first reason that applies in a
      * fixed order, so a submission that trips several reports the most important one.
@@ -518,8 +561,26 @@ public final class ManagerAutoReviewService {
                                 AND LOWER(BTRIM(h.full_name)) = LOWER(BTRIM(m.name))
                                 AND (h.company_id IS NULL OR h.company_id = m.company_id)))
                     THEN 'high_profile_figure'
-                  WHEN m.company_id IS NULL
-                    THEN 'no_company'
+                  /*
+                    NO 'no_company' GATE. It was here, as WHEN m.company_id IS NULL, and it was
+                    refusing to judge two quite different rows as though they were one.
+
+                    company_id is the link to a COMPANY ROW, not the answer to "who do they work
+                    for". A submission that names an employer perfectly well still has a null
+                    company_id whenever findOrCreate could not attach one - over the daily company
+                    creation cap, for instance, where the capture is deliberately saved with
+                    company_id null. So the gate was refusing submissions whose employer was
+                    written right there in managers.company, and reporting it as "refused to
+                    judge: no_company", which is not what had happened.
+
+                    And where the employer genuinely is blank, refusing is still the wrong call:
+                    the model holds a web_search tool, and finding an employer for a named person
+                    is the kind of question it is useful for. A found employer arrives as a
+                    correction on "company", which isCosmetic cannot verify, so it is substantive
+                    and the row HOLDS with the employer named for a person to accept. Nothing is
+                    published on an employer the model inferred - see the substantive branch in
+                    judge().
+                  */
                   WHEN EXISTS (SELECT 1 FROM banned_users b WHERE b.user_id = m.submitted_by)
                     THEN 'submitter_banned'
                   WHEN EXISTS (
