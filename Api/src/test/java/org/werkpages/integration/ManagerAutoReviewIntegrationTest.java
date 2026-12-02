@@ -238,7 +238,12 @@ class ManagerAutoReviewIntegrationTest {
         long id = await(pool.preparedQuery(
                 "INSERT INTO managers (name, company, company_id, title, status, approval_status,"
               + " overall_rating, reviews_count, category_averages, slug, submitted_by) "
-              + "VALUES ('Maureen Achebe',NULL,NULL,'Operations Manager','active',"
+              /*
+                An EMPTY STRING, not null: managers.company is NOT NULL, so "no employer given"
+                is '' in this schema and a null would fail the insert rather than exercise the
+                case. Found by writing it the obvious way first.
+              */
+              + "VALUES ('Maureen Achebe','',NULL,'Operations Manager','active',"
               + "'pending_approval',0,0,'{}'::jsonb,$1,$2) RETURNING id")
             .execute(Tuple.of("blank-company-" + UUID.randomUUID(), submitter))
             .map(rs -> rs.iterator().next().getLong("id")));
@@ -528,7 +533,7 @@ class ManagerAutoReviewIntegrationTest {
         assertEquals("pending_approval", statusOf(id));
     }
 
-    // ── publication is gated on corroboration ───────────────────────────────
+    // ── publication ─────────────────────────────────────────────────────────
 
     @Test
     void aCORROBORATEDSubmissionPublishesWithoutAHuman() throws Exception {
@@ -550,30 +555,44 @@ class ManagerAutoReviewIntegrationTest {
         verify(admin).applyApproval(eq(id), any(), any());
     }
 
+    /**
+     * AN UNCORROBORATED SUBMISSION PUBLISHES, and this test asserted the opposite until
+     * 2026-12-02.
+     *
+     * <p>It held every approval that could not be found on a public page, with the reasoning that
+     * publishing a real person's name unseen needs either evidence or a human. The effect in
+     * production was that it held nearly everything, because most managers are ordinary people who
+     * appear nowhere online and the professional-network sites that would list them are blocked
+     * from the search tool by their own terms. So the rule was not separating sound submissions
+     * from doubtful ones, it was separating public figures from everybody else, and the queue
+     * stayed exactly as full as before the feature existed.
+     *
+     * <p>Removed on the operator's explicit instruction. Note the prompt itself already says that
+     * absence of evidence is never evidence a submission is false and that the verdict rests on
+     * plausibility; this code then overrode that for every submission it could not look up, which
+     * made the prompt's instruction dead text.
+     *
+     * <p>What still holds: {@link #corroborationWithLowConfidenceStillDoesNotPublish}. The model
+     * saying it is unsure is a different thing from the internet being quiet about somebody.
+     */
     @Test
-    void anUNCORROBORATEDSubmissionGoesToTheQueueEvenInFullMode() throws Exception {
+    void anUncorroboratedButPlausibleSubmissionPublishes() throws Exception {
         long id = insertPending("Dale Winterbourne");
         AnthropicClient client = mock(AnthropicClient.class);
         org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(admin.applyApproval(anyLong(), any(), any()))
+            .thenReturn(Future.succeededFuture(new JsonObject()));
         when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
             new AnthropicClient.AutoReviewVerdict("approve",
                 "Nothing found online. Ordinary name, real employer, plausible title.",
-                new JsonObject(), "high", 820, 130, "claude-sonnet-5-5", 3, "none",
+                new JsonObject(), "high", 820, 130, "claude-sonnet-5-5", 4, "none",
                 new JsonObject().put("corroboration", "nothing found"))));
 
         await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
 
-        /*
-          THE PRODUCT RULE. Publishing a real person's name without anybody looking needs
-          either evidence or a person behind it, and plausibility is neither. "Nothing found"
-          is the ordinary answer and carries no suspicion - most managers are not public
-          figures, and the sites that would list them are excluded by their own terms - it
-          simply means a human decides this one.
-        */
-        assertEquals("hold", latestVerdict(id));
-        assertEquals("pending_approval", statusOf(id));
-        assertTrue(latestReason(id).contains("nothing public was found"), latestReason(id));
-        verify(admin, never()).applyApproval(anyLong(), any(), any());
+        assertEquals("approve", latestVerdict(id));
+        assertTrue(actedOn(id), "plausible and confident is enough; it publishes");
+        verify(admin).applyApproval(eq(id), any(), any());
     }
 
     @Test
@@ -594,21 +613,32 @@ class ManagerAutoReviewIntegrationTest {
         verify(admin, never()).applyApproval(anyLong(), any(), any());
     }
 
+    /**
+     * PARTIAL CORROBORATION PUBLISHES TOO, for the same reason as the test above.
+     *
+     * <p>"The employer is real, the person is not listed" is the single most common honest answer
+     * this system can give about an ordinary manager, and holding on it held almost everything.
+     * Asserted separately from the "none" case because the two came through different branches of
+     * the removed condition, and a half-removal would leave this one still holding.
+     */
     @Test
-    void partialCorroborationDoesNotPublishAndSaysWhy() throws Exception {
+    void partiallyCorroboratedSubmissionsPublishToo() throws Exception {
         long id = insertPending("Dale Winterbourne");
         AnthropicClient client = mock(AnthropicClient.class);
         org.werkpages.service.AdminService admin = mock(org.werkpages.service.AdminService.class);
+        when(admin.applyApproval(anyLong(), any(), any()))
+            .thenReturn(Future.succeededFuture(new JsonObject()));
         when(client.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
             new AnthropicClient.AutoReviewVerdict("approve",
                 "Partly corroborated: the employer is real, the person is not listed.",
-                new JsonObject(), "medium", 860, 140, "claude-sonnet-5-5", 3, "partly",
+                new JsonObject(), "medium", 860, 140, "claude-sonnet-5-5", 4, "partly",
                 new JsonObject().put("corroboration", "employer only"))));
 
         await(service(client, ManagerAutoReviewService.Mode.FULL, admin).review(id));
 
-        assertEquals("hold", latestVerdict(id));
-        assertTrue(latestReason(id).contains("only part of it"), latestReason(id));
+        assertEquals("approve", latestVerdict(id));
+        assertTrue(actedOn(id));
+        verify(admin).applyApproval(eq(id), any(), any());
     }
 
     // ── the mode that must not start ─────────────────────────────────────────

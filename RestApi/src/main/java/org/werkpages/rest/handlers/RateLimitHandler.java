@@ -26,12 +26,36 @@ public class RateLimitHandler {
         long now = System.currentTimeMillis();
         long windowStart = now - windowMs;
 
+        /*
+          A REJECTED REQUEST MUST NOT EXTEND THE WINDOW THAT REJECTED IT.
+
+          This used to addLast(now) unconditionally and compare afterwards, so a caller already
+          over the limit pushed its own window forward with every rejection. Combined with any
+          client that retries - the browser's auth context retried three times on a 429 until
+          2026-12-02 - it became self-sustaining: the retries kept the count above the limit, so
+          the lockout outlived the burst that caused it, and the "Retry-After: 60" this handler
+          returns was a promise it then broke. One admin page load fires nine requests, so a few
+          refreshes were enough to start it.
+
+          The timestamp is now recorded only when the request is actually let through. Being
+          refused costs the caller nothing further and the window drains on its own. A caller that
+          keeps hammering while blocked still gets 429 every time; it just cannot lengthen its own
+          block.
+
+          Decided inside compute() rather than by re-reading the deque afterwards, because the map
+          is concurrent and another request on the same IP can change the size between the two.
+        */
+        java.util.concurrent.atomic.AtomicBoolean allowed =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
         requestLog.compute(ip, (key, timestamps) -> {
             if (timestamps == null) timestamps = new ArrayDeque<>();
             while (!timestamps.isEmpty() && timestamps.peekFirst() < windowStart) {
                 timestamps.pollFirst();
             }
-            timestamps.addLast(now);
+            if (timestamps.size() < maxRequests) {
+                timestamps.addLast(now);
+                allowed.set(true);
+            }
             return timestamps;
         });
 
@@ -53,8 +77,7 @@ public class RateLimitHandler {
             });
         }
 
-        int count = requestLog.get(ip).size();
-        if (count > maxRequests) {
+        if (!allowed.get()) {
             ctx.response()
                .setStatusCode(429)
                .putHeader("Content-Type", "application/json")
