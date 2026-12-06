@@ -257,26 +257,63 @@ public class AdminService {
             });
     }
 
+    /**
+     * How many ratings travel with each row of the queue.
+     *
+     * <p>Ten, because that is exactly what the per-row request this replaced asked for
+     * ({@code /api/managers/<id>/reviews?limit=10}), so the panel shows precisely what it showed
+     * before and no admin loses sight of anything while deciding.
+     */
+    private static final int PENDING_QUEUE_RATINGS_PER_ROW = 10;
+
     public Future<JsonObject> getPendingManagers(String auth0Id, int limit, int offset) {
         return requireAdmin(auth0Id)
-            .compose(adminId -> managerRepo.findPendingForAdmin(limit, offset))
+            .compose(adminId -> managerRepo.findPendingForAdmin(limit, offset)
             /*
-              WHAT MAY ALREADY EXIST, ATTACHED TO THE ROW IT IS ABOUT.
+              WHAT MAY ALREADY EXIST, AND WHAT IS BEING JUDGED, ATTACHED TO THE ROW IT IS ABOUT.
 
               Deciding a pending manager used to mean leaving the queue for the merge tab, finding
               the existing profile by hand, merging and coming back. The information needed to
               make that offer is one query away, so the queue carries it and the decision happens
               where the decision is being made.
 
-              Fetched after the page rather than joined into it: the lookalike predicate is a
-              self-join on a name distance, and folding it into the pending query would make the
-              queue's own plan depend on it. One extra round trip for the whole page.
+              The RATINGS travel with the queue for a harder reason. The panel used to fetch them
+              one HTTP request per row, and the queue lists up to 50 rows, so a single admin page
+              load cost up to 59 requests against a budget of 200 per minute per address. The third
+              refresh crossed it and RateMyManagers production answered "Too many requests" to
+              everything on the page, the queue included (reported 2026-12-06). This product's
+              admin panel carried the identical fan-out and the identical ceiling. Approving a
+              manager IS a decision about their ratings, so the page cannot usefully render without
+              them; the only thing that was ever wrong was asking for them 50 times.
+
+              Both are fetched after the page rather than joined into it: the lookalike predicate
+              is a self-join on a name distance, and folding it into the pending query would make
+              the queue's own plan depend on it. Two extra round trips for the whole page, run
+              together, however many rows it holds.
             */
             .compose(rows -> {
                 java.util.List<Row> page = new java.util.ArrayList<>();
                 java.util.List<Long> ids = new java.util.ArrayList<>();
                 for (Row row : rows) { page.add(row); ids.add(row.getLong("id")); }
-                return managerRepo.findLiveLookalikes(ids).map(candidates -> {
+                /*
+                  isAdmin is true and the viewer is this admin: requireAdmin above has already
+                  established both. That reproduces what the per-row endpoint returned to an
+                  admin's own credentials, withheld ratings included - the ones most likely to be
+                  the reason a manager is in this queue at all.
+                */
+                return Future.all(
+                    managerRepo.findLiveLookalikes(ids),
+                    reviewRepo.findByManagers(ids, PENDING_QUEUE_RATINGS_PER_ROW, adminId, true)
+                ).map(both -> {
+                    RowSet<Row> candidates = both.resultAt(0);
+                    RowSet<Row> ratings    = both.resultAt(1);
+
+                    java.util.Map<Long, JsonArray> byManager = new java.util.HashMap<>();
+                    for (Row r : ratings) {
+                        byManager.computeIfAbsent(r.getLong("manager_id"), k -> new JsonArray())
+                            .add(ManagerService.buildReviewJson(r, adminId));
+                    }
+
                     java.util.Map<Long, JsonArray> byPending = new java.util.HashMap<>();
                     for (Row c : candidates) {
                         byPending.computeIfAbsent(c.getLong("pending_id"), k -> new JsonArray())
@@ -297,21 +334,31 @@ public class AdminService {
                                    spelling" rather than only "similar". */
                                 .put("nameDistance",  c.getInteger("name_distance")));
                     }
-                    return new Object[] { page, byPending };
+                    return new Object[] { page, byPending, byManager };
                 });
-            })
+            }))
             .map(pair -> {
                 @SuppressWarnings("unchecked")
                 java.util.List<Row> rows = (java.util.List<Row>) ((Object[]) pair)[0];
                 @SuppressWarnings("unchecked")
                 java.util.Map<Long, JsonArray> byPending =
                     (java.util.Map<Long, JsonArray>) ((Object[]) pair)[1];
+                @SuppressWarnings("unchecked")
+                java.util.Map<Long, JsonArray> byManager =
+                    (java.util.Map<Long, JsonArray>) ((Object[]) pair)[2];
                 JsonArray result = new JsonArray();
                 for (Row row : rows) {
                     result.add(new JsonObject()
                         /* Empty where nothing resembles it, which is the common case. */
                         .put("duplicateCandidates",
                              byPending.getOrDefault(row.getLong("id"), new JsonArray()))
+                        /*
+                          ALWAYS PRESENT, empty where the row has no ratings, so the client never
+                          has to decide between "none" and "not sent" - and never has a reason to
+                          go and ask.
+                        */
+                        .put("reviews",
+                             byManager.getOrDefault(row.getLong("id"), new JsonArray()))
                         .put("id", row.getLong("id"))
                         .put("name", row.getString("name"))
                         .put("company", row.getString("company"))

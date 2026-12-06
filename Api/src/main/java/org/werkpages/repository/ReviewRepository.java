@@ -112,18 +112,73 @@ public class ReviewRepository {
             String sql = String.format(
                 "SELECT r.*, " + EFFECTIVE_WORKED_UNTIL
                 + " FROM reviews r WHERE r.manager_id = $1 AND r.deleted_at IS NULL "
-                // A platform example is PERMANENT and always shown (blurred when gated, labelled
-                // when unlocked). The weight-window clause below only ever gated seeds; now that
-                // examples are retained as demonstrations, origin keeps them visible after the
-                // 14-day window the old seed lifecycle used. Stats are unaffected: recalculate
-                // excludes examples by origin, not by presence in this list.
-                + "AND (r.origin = 'platform_example' "
-                + "     OR r.weight = FALSE OR r.weight_expires_on IS NULL OR r.weight_expires_on > CURRENT_DATE) "
-                + "AND (r.disposition = 'live' OR $4 = TRUE OR ($5::uuid IS NOT NULL AND r.user_id = $5)) "
+                + visibleToCaller("$4", "$5")
                 + "ORDER BY %s LIMIT $2 OFFSET $3", orderBy.replace("created_at", "r.created_at")
                     .replace("helpful_count", "r.helpful_count").replace("overall_rating", "r.overall_rating"));
             return db.preparedQuery(sql).execute(Tuple.of(managerId, limit, offset, isAdmin, viewerId));
         }
+    }
+
+    /**
+     * Which ratings this caller may see, as ONE predicate both readers share.
+     *
+     * <p>Written once because it is a visibility rule: two copies of it are two chances to let a
+     * withheld rating out, and the copy that drifts is the one nobody is looking at. The parameter
+     * positions differ between callers, so they are passed in rather than hard-coded.
+     *
+     * <p>A platform example is PERMANENT and always shown (blurred when gated, labelled when
+     * unlocked). The weight-window clause only ever gated seeds; now that examples are retained as
+     * demonstrations, origin keeps them visible after the 14-day window the old seed lifecycle
+     * used. Stats are unaffected: recalculate excludes examples by origin, not by presence in this
+     * list.
+     *
+     * @param isAdminParam  placeholder holding a boolean: true sees withheld ratings
+     * @param viewerIdParam placeholder holding the AUTHENTICATED caller's id, or null
+     */
+    private static String visibleToCaller(String isAdminParam, String viewerIdParam) {
+        return "AND (r.origin = 'platform_example' "
+             + "     OR r.weight = FALSE OR r.weight_expires_on IS NULL OR r.weight_expires_on > CURRENT_DATE) "
+             + "AND (r.disposition = 'live' OR " + isAdminParam + " = TRUE "
+             + "     OR (" + viewerIdParam + "::uuid IS NOT NULL AND r.user_id = " + viewerIdParam + ")) ";
+    }
+
+    /**
+     * The newest ratings for MANY managers at once, capped per manager.
+     *
+     * <p>Exists because the admin queue needs the ratings of every row it lists, and fetching them
+     * a row at a time meant one HTTP request per row. The queue's own limit defaults to 50, so a
+     * single admin page load cost up to 59 requests against a 200-per-minute budget, and a third
+     * refresh exhausted it: RateMyManagers production returned
+     * {@code {"error":"Too many requests. Please try again later."}} on 2026-12-06, and this
+     * product's admin panel carried the identical fan-out.
+     *
+     * <p>One round trip for the whole page, matching {@code ManagerRepository.findLiveLookalikes},
+     * which the same queue already uses for the same reason.
+     *
+     * <p>Ordered newest first per manager and numbered with a window function rather than with a
+     * LIMIT per manager, because a LIMIT cannot be applied per partition. {@code id} breaks ties on
+     * identical timestamps so the cap is deterministic - two rows created in the same millisecond
+     * would otherwise make which one is dropped arbitrary.
+     *
+     * <p>Visibility is the same rule the single-manager reader applies, through
+     * {@link #visibleToCaller}: withheld ratings travel only to an admin or to their own author.
+     */
+    public Future<RowSet<Row>> findByManagers(java.util.List<Long> managerIds, int perManagerLimit,
+                                               UUID viewerId, boolean isAdmin) {
+        if (managerIds == null || managerIds.isEmpty()) {
+            return db.preparedQuery("SELECT 1 WHERE false").execute();
+        }
+        String sql =
+              "SELECT * FROM ("
+            + "  SELECT r.*, " + EFFECTIVE_WORKED_UNTIL + ", "
+            + "         ROW_NUMBER() OVER (PARTITION BY r.manager_id"
+            + "                            ORDER BY r.created_at DESC, r.id DESC) AS rn"
+            + "    FROM reviews r"
+            + "   WHERE r.manager_id = ANY($1) AND r.deleted_at IS NULL "
+            +        visibleToCaller("$3", "$4")
+            + ") t WHERE t.rn <= $2 ORDER BY t.manager_id, t.rn";
+        return db.preparedQuery(sql).execute(Tuple.of(
+            managerIds.toArray(new Long[0]), perManagerLimit, isAdmin, viewerId));
     }
 
     public Future<RowSet<Row>> findCareerSegmentsByManager(long managerId, int limit, int offset) {

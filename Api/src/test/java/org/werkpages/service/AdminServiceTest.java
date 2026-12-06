@@ -99,6 +99,24 @@ class AdminServiceTest {
         RowSet<Row> noLookalikes = rowSetOf();
         when(managerRepo.findLiveLookalikes(anyList()))
             .thenReturn(Future.succeededFuture(noLookalikes));
+        /*
+          And the same for the queue's RATINGS, for the same reason and with the same trap.
+
+          The admin queue used to fetch each row's ratings over its own HTTP request, one per row.
+          With a 50-row queue that cost up to 59 requests per page load against a limit of 200 a
+          minute, so a third refresh returned "Too many requests" for everything on the page -
+          reported from RateMyManagers production on 2026-12-06, with this panel carrying the
+          identical fan-out. They are now batched into the queue's own payload, which means one
+          more collaborator call these mocks cannot know about: unstubbed, Mockito hands back null
+          and Future.all NPEs before any assertion runs.
+
+          The default is "no ratings", so every existing test keeps meaning exactly what it meant:
+          they are about how a pending row is mapped and paged. A test that cares about ratings
+          stubs its own rows.
+        */
+        RowSet<Row> noRatings = rowSetOf();
+        when(reviewRepo.findByManagers(anyList(), anyInt(), any(), anyBoolean()))
+            .thenReturn(Future.succeededFuture(noRatings));
         // The merge is a transaction over six tables now, so it lives in its own collaborator and
         // is injected here as a double. What it DOES is covered against a real database by
         // ManagerMergeIntegrationTest; what these tests still own is the orchestration around it.
@@ -168,6 +186,13 @@ class AdminServiceTest {
         assertEquals("Acme", item.getString("company"));
         assertEquals("Manager", item.getString("title"));
         assertEquals("alice99", item.getString("submittedBy"));
+        /*
+          Always sent, empty here because this row has no ratings. Present rather than absent so
+          the panel never has to tell "none" from "not sent" - telling them apart is what used to
+          send it off to ask, one request per row.
+        */
+        assertNotNull(item.getJsonArray("reviews"), "the queue row must always carry a ratings list");
+        assertTrue(item.getJsonArray("reviews").isEmpty());
         assertEquals(20, result.getInteger("limit"));
         assertEquals(5, result.getInteger("offset"));
     }
