@@ -2130,6 +2130,26 @@ paths:
                 city:
                   type: string
                   nullable: true
+                # One token per EDITING EPISODE, not per request.
+                #
+                # The capture fires on a pause in typing, and its client-side dedupe key is
+                # firstName|lastName|title|companyName - so it only recognises a repeat when every
+                # field matches. Somebody moving on to a second person edits the first name first,
+                # which makes a different key and therefore a second row. Production produced six
+                # rows for one person this way, "Alan Ziemianin" through "Alan Zaimiani", while
+                # they typed and corrected a surname.
+                #
+                # Every capture sent while they are still editing carries the same token, and each
+                # rewrites the row the first one created rather than adding another. Last state
+                # wins.
+                #
+                # OPTIONAL, and it must stay optional. This endpoint's contract is to be invisible
+                # and never to refuse: a client that sends no token, or sends a malformed one, gets
+                # the plain insert that everything got before the token existed.
+                captureToken:
+                  type: string
+                  format: uuid
+                  nullable: true
       responses:
         '202':
           description: Accepted — pending manager queued for admin review (nothing returned to caller)
@@ -5020,6 +5040,71 @@ paths:
         '403':
           description: Forbidden
 
+  /api/admin/moderation/ai-processing:
+    get:
+      operationId: adminGetAiProcessing
+      summary: Whether paid AI processing is switched on, and who last changed it
+      description: >-
+        The "AI processing" switch. Covers every paid call in the manager verification and approval
+        pipeline: research, identity resolution and duplicate evaluation. Admin only for READING
+        too, because this is the setting that decides whether the platform spends money.
+      tags:
+        - Admin
+      responses:
+        '200':
+          description: The current setting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:   { type: boolean }
+                  changedAt: { type: string, nullable: true }
+                  changedBy: { type: string, nullable: true }
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+    put:
+      operationId: adminSetAiProcessing
+      summary: Switch paid AI processing on or off
+      description: >-
+        Takes effect immediately, in every process within the setting's refresh window, and
+        survives a restart. Turning it OFF pauses new provider requests and reserves no budget for
+        them; observations are still collected, queued work keeps its place, deterministic stages
+        and valid cached evidence still run, and nothing about published profiles, career history,
+        ratings or manual approval changes. Requests already dispatched may finish.
+      tags:
+        - Admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - enabled
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: The setting after the change
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:   { type: boolean }
+                  changedAt: { type: string, nullable: true }
+                  changedBy: { type: string, nullable: true }
+        '400':
+          description: Malformed body
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+
   /api/admin/moderation/held-ratings:
     get:
       operationId: adminModerationHeldRatings
@@ -6235,6 +6320,470 @@ paths:
           description: Entry deleted
         '403':
           description: Forbidden
+
+  /api/managers/observe:
+    post:
+      operationId: recordSearchObservation
+      summary: >-
+        Record one search observation. Anonymous, fire-and-forget, and no visitor ever sees a
+        challenge or an error on this path.
+      description: >-
+        Answers 202 for every body this schema admits, INCLUDING one it could not use: an
+        unrecognised kind, an empty payload, or a manager_selected naming nothing all answer
+        202 with recorded=false, because a visitor only knows they are searching.
+        A body that violates the schema answers 400 from the request validator, as on
+        anonymous-capture. That is not a visitor-facing error - the client is fire-and-forget
+        and ignores the response - it is a client/server mismatch, and answering 202 to it
+        would hide the mismatch while losing the observation just the same.
+        Earlier wording here said "always answers 202, it NEVER refuses", which its own
+        required/enum below made untrue; the handler does behave that way, the validator in
+        front of it does not.
+        The observation is a 7-day
+        working buffer entry, not a manager: it renders no tile and no public query reads it.
+        search_attempt_id identifies ONE search operation, so a manager_selected event resolves only
+        the subject of its own attempt rather than every candidate in the session.
+      tags: [Managers]
+      # NO AUTH, like anonymous-capture above. A logged-out visitor's search is the entire
+      # population this pipeline learns from: requiring a session here would mean it learned only
+      # from people who had already joined. Without this line the global bearer requirement applies
+      # and every observation answers 401, which is what happened first time.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind:
+                  type: string
+                  enum: [snapshot, search_submitted, company_selected, manager_selected, rating_started]
+                name:      { type: string, maxLength: 200, nullable: true }
+                company:   { type: string, maxLength: 200, nullable: true }
+                title:     { type: string, maxLength: 200, nullable: true }
+                country:   { type: string, maxLength: 100, nullable: true }
+                state:     { type: string, maxLength: 100, nullable: true }
+                companyId: { type: integer, format: int64, nullable: true }
+                selectedManagerId: { type: integer, format: int64, nullable: true }
+                captureToken:    { type: string, format: uuid, nullable: true }
+                searchAttemptId: { type: string, format: uuid, nullable: true }
+      responses:
+        '202':
+          description: Accepted, whether or not anything was recorded
+          content:
+            application/json:
+              schema: { type: object }
+        '400':
+          description: >-
+            The body did not satisfy the schema above, refused by the request validator before
+            the handler runs. Declared because it is reachable, and an undeclared status is one
+            nobody writing a client knows to expect.
+          content:
+            application/json:
+              schema: { type: object }
+
+  /api/admin/discovery/candidates:
+    get:
+      operationId: adminDiscoveryQueue
+      summary: >-
+        The manager-discovery candidate queues (admin only). THREE lists, not one: "needs-you" is
+        work a person must judge, "awaiting" is the pipeline still working and is deliberately not
+        presented as a task, "resolved" is history.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: queue
+          required: false
+          schema: { type: string, enum: [needs-you, awaiting, resolved], default: needs-you }
+        - in: query
+          name: limit
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - in: query
+          name: offset
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: "The queue, with per-state counts and the needs-you total"
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/metrics:
+    get:
+      operationId: adminDiscoveryMetrics
+      summary: >-
+        Discovery metrics (admin only): escalation rate, cost per RESOLVED candidate, evidence
+        reuse and today's budget per workstream. Cost per call is deliberately not the headline -
+        it looked excellent on 2026-12-02 while roughly 950 of 1,098 verdicts bought nothing.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: days
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 90, default: 7 }
+      responses:
+        '200':
+          description: Metrics over the window
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}:
+    get:
+      operationId: adminDiscoveryCandidate
+      summary: >-
+        One candidate (admin only): its fields with per-field provenance, which observations built
+        it, and every decision with the policy version in force. Observation payloads read as
+        expired past the seven-day retention window, which the response states rather than hides.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The candidate in full
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: Invalid candidate id }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/lock:
+    post:
+      operationId: adminDiscoveryLockCandidate
+      summary: >-
+        Hold a candidate (admin only). admin_locked is the engine's terminal state: new
+        observations are still recorded against it and nothing is re-evaluated, so a person's
+        decision is never quietly overridden by the pipeline.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The locked candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: Invalid candidate id }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/unlock:
+    post:
+      operationId: adminDiscoveryUnlockCandidate
+      summary: >-
+        Hand a candidate back (admin only). It returns to needs_admin_review rather than to the
+        pipeline's own queue: unlocking hands it back, it does not declare it fine.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The unlocked candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Invalid candidate id, or it is not locked" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/publish:
+    post:
+      operationId: adminDiscoveryPublishCandidate
+      summary: >-
+        Publish a candidate (admin only). An admin overrides the POLICY - no corroboration
+        threshold, no confidence threshold - and never the GATES: a suppressed identity or a
+        high-profile figure is refused whoever asks. The revision is checked, so two admins on
+        the same screen cannot both act on a row one of them has already changed.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: { type: integer }
+                note: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The published candidate, with its manager id
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Invalid candidate id, already closed, or refused by a hard gate" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '409': { description: The candidate has changed since it was loaded }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/dismiss:
+    post:
+      operationId: adminDiscoveryDismissCandidate
+      summary: Dismiss a candidate (admin only). It was nothing, or it is not something to publish.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: { type: integer }
+                note: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The dismissed candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: Invalid candidate id }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '409': { description: The candidate has changed since it was loaded }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/associate:
+    post:
+      operationId: adminDiscoveryAssociateCandidate
+      summary: >-
+        Close a candidate against an existing manager (admin only). The manager must be one a
+        contributor can reach, approved or ghost: an id in a request body is an assertion rather
+        than a fact.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, managerId]
+              properties:
+                revision:  { type: integer }
+                managerId: { type: integer, format: int64 }
+                note:      { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The associated candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Invalid candidate id, or that manager is not publicly reachable" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '409': { description: The candidate has changed since it was loaded }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/combine:
+    post:
+      operationId: adminDiscoveryCombineCandidate
+      summary: >-
+        Combine this candidate into another (admin only). The loser is kept and points at the
+        survivor, which is the idiom managers.merged_into already uses and is what makes the undo
+        a pointer change rather than a resurrection.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, survivorId]
+              properties:
+                revision:   { type: integer }
+                survivorId: { type: integer, format: int64 }
+                note:       { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The combined candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Invalid ids, combining into itself, or into an already-combined row" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Survivor not found }
+        '409': { description: The candidate has changed since it was loaded }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/uncombine:
+    post:
+      operationId: adminDiscoveryUncombineCandidate
+      summary: >-
+        Undo a combine (admin only). The memberships went across, so they come back with it, and
+        the candidate returns to needs_admin_review rather than to the pipeline.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The uncombined candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Invalid candidate id, or it is not combined into anything" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/candidates/{id}/split:
+    post:
+      operationId: adminDiscoverySplitCandidate
+      summary: >-
+        Split named observations into a new candidate (admin only). The original is locked, because
+        splitting is a decision about who these observations describe and the pipeline must not
+        re-fold them. Past the seven-day payload window a split separates the candidate GOING
+        FORWARD: the original searches cannot be reconstructed, because the strings are gone.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [observationIds]
+              properties:
+                observationIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items: { type: integer, format: int64 }
+                note: { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The new candidate carrying the split-out observations
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "No observations named, one of them is not this candidate's, or it would empty the candidate" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
+  /api/admin/discovery/suppressions:
+    post:
+      operationId: adminDiscoverySuppressIdentity
+      summary: >-
+        Honour a removal request (admin only). Erases the person from search_observations,
+        manager_candidates and the evidence naming them, and suppresses the identity in ONE
+        transaction - erasing without suppressing means the next search rebuilds them, which is the
+        recreation risk novel to a pipeline that reconstructs people from searches.
+      description: >-
+        Company null suppresses the name at every employer, which is what a removal request from a
+        person usually means. A named company suppresses that employment only and leaves the person
+        free to appear elsewhere. Matching is exact on the normalised name plus the pipeline's own
+        spelling-variant rule, which refuses two different first names - so a request from one
+        person cannot erase a stranger who shares their surname.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:    { type: string, minLength: 1, maxLength: 200 }
+                company: { type: string, maxLength: 200, nullable: true }
+                reason:
+                  type: string
+                  enum: [removal_request, disputed, blocked]
+                  default: removal_request
+                note:    { type: string, maxLength: 1000, nullable: true }
+      responses:
+        '200':
+          description: "How many rows were erased, and that the identity is now suppressed"
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: A name is required }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '503': { description: Manager discovery not configured }
 
   /api/admin/company-stats/maintain:
     post:

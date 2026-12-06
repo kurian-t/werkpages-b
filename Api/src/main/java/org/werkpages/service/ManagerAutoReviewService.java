@@ -559,6 +559,10 @@ public final class ManagerAutoReviewService {
      *
      * <p>One query rather than five round trips, returning the first reason that applies in a
      * fixed order, so a submission that trips several reports the most important one.
+     *
+     * <p><b>The four value-level rules are in {@link HardGate}</b>, which is the same
+     * implementation {@link DiscoveryGate} runs, and they are applied to the name and title this
+     * query returns. The order they run in is unchanged.
      */
     private Future<String> firstGate(long managerId) {
         return db.preparedQuery("""
@@ -599,27 +603,22 @@ public final class ManagerAutoReviewService {
                     THEN 'submitter_has_open_proof_challenge'
                   WHEN u.confidence IS NOT NULL AND u.confidence < $2
                     THEN 'submitter_confidence_below_watch'
-                  WHEN BTRIM(COALESCE(m.name, '')) = '' OR LENGTH(m.name) > 120
-                    THEN 'name_length'
-                  -- POSIX classes, not PCRE. PostgreSQL's regex engine rejects the Unicode
-                  -- property syntax outright, and a hand-written control-character range is read
-                  -- as the literal set of the characters spelling it - so it matched any name
-                  -- containing a 'u'. Both were caught by running this against a real database
-                  -- rather than by reading it.
-                  WHEN m.name ~ '[[:cntrl:]]' OR COALESCE(m.title, '') ~ '[[:cntrl:]]'
-                    THEN 'control_characters'
-                  -- An address or a link, which a directory must not publish under a person's
-                  -- name whatever else is true of it. Deterministic rather than left to the
-                  -- model, because the harm is a privacy leak and not a matter of judgement.
-                  WHEN m.name ~ '@' OR m.name ~* '(https?://|www\\.)'
-                    THEN 'name_contains_contact_details'
-                  -- Fewer than half the characters are letters or spaces: an address, a phone
-                  -- number, a URL or keyboard noise rather than a person's name. [[:alpha:]] is
-                  -- locale-aware on a UTF-8 database, so accented names pass.
-                  WHEN LENGTH(REGEXP_REPLACE(m.name, '[^[:alpha:] ]', '', 'g')) * 2 < LENGTH(m.name)
-                    THEN 'name_mostly_not_letters'
                   ELSE NULL
-                END AS gate
+                END AS gate,
+                /*
+                  THE VALUES, so the four rules that need nothing but them are applied by the one
+                  implementation that also serves the discovery pipeline. They were four more
+                  WHEN branches here, restated in Java over there, and nothing in the build would
+                  have noticed the two drifting apart.
+
+                  The SQL kept is what genuinely needs the database: a figure on the high-profile
+                  list, a banned submitter, an open proof challenge, a confidence score. The order
+                  is unchanged - those four first, then name_length, control_characters,
+                  name_contains_contact_details, name_mostly_not_letters - because a submission
+                  that trips several must keep reporting the same one it always did.
+                */
+                       m.name AS gate_name,
+                       m.title AS gate_title
                   FROM managers m
                   LEFT JOIN users u ON u.id = m.submitted_by
                  WHERE m.id = $1
@@ -627,7 +626,13 @@ public final class ManagerAutoReviewService {
             .execute(Tuple.of(managerId, ConfidenceRepository.WATCH_BELOW))
             .map(rs -> {
                 var it = rs.iterator();
-                return it.hasNext() ? it.next().getString("gate") : null;
+                if (!it.hasNext()) return null;
+                var row = it.next();
+                String fromDatabase = row.getString("gate");
+                if (fromDatabase != null) return fromDatabase;
+                HardGate.Refusal onValues = HardGate.checkValues(
+                    row.getString("gate_name"), row.getString("gate_title"));
+                return onValues == null ? null : onValues.reason();
             });
     }
 

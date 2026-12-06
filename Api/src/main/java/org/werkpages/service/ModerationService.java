@@ -674,11 +674,77 @@ public final class ModerationService {
                     "A role cannot be merged into itself."));
             }
             return merges.mergeRoles(managerId, keepRoleId, supersededRoleId, adminId)
+                /*
+                  BOTH REFUSAL TYPES, because the message IS the remedy.
+
+                  mergeRoles refuses with IllegalStateException when the two roles are at
+                  different employers and when they are different jobs, and this mapped only
+                  IllegalArgumentException. serviceExceptionIn's note in the test puts it exactly:
+                  the handler maps ServiceException and nothing else, so an unmapped refusal
+                  reached the admin as a generic 500 with no text.
+
+                  That is the same failure as the admin page reading only data.error, and here it
+                  is worse than cosmetic: the message names the order of operations that fixes the
+                  problem - correct the title or the dates first, then merge - and an admin who
+                  cannot see it has no way to know the merge is recoverable at all.
+
+                  AdminService.mergeRecordedRoles already maps both types to a conflict for this
+                  reason, and said so in a comment. Two callers of one service disagreed; this was
+                  the one that was wrong.
+
+                  409, not 400: the request is well formed and it is the stored data that
+                  conflicts with it.
+                */
                 .recover(err -> Future.failedFuture(
                     err instanceof IllegalArgumentException
-                        ? ServiceException.badRequest(err.getMessage()) : err));
+                        ? ServiceException.badRequest(err.getMessage())
+                        : err instanceof IllegalStateException
+                            ? ServiceException.conflict(err.getMessage()) : err));
         });
     }
+
+    // ── the "AI processing" switch ──────────────────────────────────
+
+    /**
+     * The switch and who last threw it. Admin only, like everything else on this service.
+     *
+     * <p>Behind {@code requireAdmin} rather than merely hidden in the UI, because a disabled
+     * control is a courtesy and not a gate: this is the setting that decides whether the platform
+     * spends money, so reading and writing it both go through the same check as a moderation
+     * decision.
+     */
+    public Future<JsonObject> aiProcessing(String auth0Id) {
+        return requireAdmin(auth0Id).compose(adminId -> aiSetting().current());
+    }
+
+    /**
+     * Sets the switch, recording the admin who did it and when.
+     *
+     * <p>The write updates the in-process cache as it returns, so the operator who turned it off
+     * sees it take effect immediately rather than within the refresh window.
+     */
+    public Future<JsonObject> setAiProcessing(String auth0Id, boolean enabled) {
+        return requireAdmin(auth0Id).compose(adminId -> aiSetting().set(enabled, adminId));
+    }
+
+    /**
+     * The setting object, created lazily against this service's own pool.
+     *
+     * <p>Lazy and cached on the field because {@code ModerationService} has several constructors
+     * and adding a required argument to all of them, in two products, for one toggle would be a
+     * larger change than the toggle. The object itself holds the cache, so one instance per
+     * service is what makes the cache worth having.
+     */
+    private AiProcessingSetting aiSetting() {
+        AiProcessingSetting existing = aiProcessing;
+        if (existing != null) return existing;
+        synchronized (this) {
+            if (aiProcessing == null) aiProcessing = new AiProcessingSetting(db);
+            return aiProcessing;
+        }
+    }
+
+    private volatile AiProcessingSetting aiProcessing;
 
     // ── conflicts ────────────────────────────────────────────────────────────
 

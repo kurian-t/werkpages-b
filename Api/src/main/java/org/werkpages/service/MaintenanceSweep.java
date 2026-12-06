@@ -63,6 +63,26 @@ public class MaintenanceSweep {
         Fields.env("MANAGER_AUTO_REVIEW_PERIOD_MS", "300000"));
 
     /**
+     * How often the discovery pipeline runs: two minutes.
+     *
+     * <p>Faster than the auto-review pass, because most of what it does is free. Session assembly,
+     * retrieval and deterministic resolution are code over rows, and a visitor who searched a
+     * minute ago is the case where a fast answer has any chance of mattering. The metered stages
+     * inside it are bounded by their own daily caps rather than by how often this ticks, which is
+     * what makes a short period safe.
+     */
+    public static final long DISCOVERY_PERIOD_MS = Long.parseLong(
+        Fields.env("DISCOVERY_PERIOD_MS", "120000"));
+
+    /** How many sittings one pass processes. */
+    public static final int DISCOVERY_EPISODE_BATCH = Integer.parseInt(
+        Fields.env("DISCOVERY_EPISODE_BATCH", "50"));
+
+    /** How many candidates one pass puts through the engine. */
+    public static final int DISCOVERY_ENGINE_BATCH = Integer.parseInt(
+        Fields.env("DISCOVERY_ENGINE_BATCH", "25"));
+
+    /**
      * How many managers one night judges.
      *
      * <p>Small on purpose. A prompt that turns out to be wrong should be wrong about fifty rows
@@ -129,6 +149,12 @@ public class MaintenanceSweep {
      * lock safely because its work is one transaction; this is not.
      */
     /** Guards the auto-review timer separately: it runs on its own schedule. */
+    /** Null unless wired by {@code withDiscovery}. */
+    private ManagerDiscoveryService discovery;
+
+    private final java.util.concurrent.atomic.AtomicBoolean discoveryRunning =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+
     private final java.util.concurrent.atomic.AtomicBoolean autoReviewRunning =
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -280,6 +306,97 @@ public class MaintenanceSweep {
         return this;
     }
 
+    /**
+     * Wires in the discovery pipeline. Chainable.
+     *
+     * <p>Its daily work - observation retention, candidate expiry, reservation recovery and the
+     * dual-write drift check - joins {@link #runOnce}, because a second daily timer would be a
+     * second thing to forget. Its two-minute work gets {@link #scheduleDiscovery}, for the same
+     * reason the auto-review pass has its own: queue work that only moves on redeployment is work
+     * that does not move.
+     */
+    public MaintenanceSweep withDiscovery(ManagerDiscoveryService service) {
+        this.discovery = service;
+        return this;
+    }
+
+    /**
+     * The two-minute discovery pass: new sittings into candidates, then candidates through the
+     * engine.
+     *
+     * <p>Its own guard, like the auto-review pass. Two passes at once would read the same
+     * unprocessed episodes and the same awaiting candidates, and the second would lose every
+     * revision guard it tried - which is correct behaviour producing pure waste.
+     */
+    public void scheduleDiscovery(Vertx vertx) {
+        scheduleDiscovery(vertx, INITIAL_DELAY_MS, DISCOVERY_PERIOD_MS);
+    }
+
+    /** As above, with the delays given, which is what makes it testable. */
+    public void scheduleDiscovery(Vertx vertx, long initialDelayMs, long periodMs) {
+        vertx.setPeriodic(initialDelayMs, periodMs, timerId -> {
+            if (!discoveryRunning.compareAndSet(false, true)) {
+                System.out.println("\u00b7 discovery still running, skipping this tick");
+                return;
+            }
+            runDiscoveryOnce().onComplete(ignored -> discoveryRunning.set(false));
+        });
+    }
+
+    /**
+     * One discovery pass. Public so a test can drive it without a timer.
+     *
+     * <p>Assembly first, then the engine, then the re-examination of escalated candidates. The
+     * order matters: a candidate created by this pass should be decided by the same pass rather
+     * than waiting two minutes, and an escalated candidate should be reconsidered only after
+     * anything new has been folded into it.
+     */
+    public Future<Void> runDiscoveryOnce() {
+        if (discovery == null) return Future.succeededFuture();
+        return discovery.processTokenless(DISCOVERY_EPISODE_BATCH)
+            .compose(tokenless -> assembleUnprocessedEpisodes())
+            .compose(assembled -> discovery.runEngineBatch(DISCOVERY_ENGINE_BATCH))
+            .compose(decided -> discovery.reEvaluateEscalated(DISCOVERY_ENGINE_BATCH))
+            .compose(reconsidered -> discovery.healUnpublishedApprovals(50))
+            /*
+              LAST, AND THAT IS THE PRIORITY ORDER. Incoming candidates and the pending backlog
+              come first; reviewing already-published profiles is the workstream whose verdicts
+              cannot change anything, so it runs on whatever is left and against its own much
+              smaller cap.
+            */
+            .compose(healed -> discovery.runPublishedQualityReview(10))
+            .<Void>mapEmpty()
+            .otherwise(failure -> {
+                System.err.println("discovery pass failed: " + failure.getMessage());
+                return null;
+            });
+    }
+
+    private Future<Integer> assembleUnprocessedEpisodes() {
+        return observationRepoFor().compose(repo -> repo == null
+            ? Future.succeededFuture(0)
+            : repo.unprocessedEpisodes(DISCOVERY_EPISODE_BATCH).compose(tokens -> {
+                Future<Integer> chain = Future.succeededFuture(0);
+                for (java.util.UUID token : tokens) {
+                    chain = chain.compose(sofar -> discovery.processEpisode(token)
+                        .map(n -> sofar + n)
+                        .otherwise(sofar));
+                }
+                return chain;
+            }));
+    }
+
+    /**
+     * The observation repository, reached through the discovery service.
+     *
+     * <p>Rather than a second field holding the same object. The sweep needs exactly one query
+     * from it - which sittings have not been processed - and a duplicate reference is a duplicate
+     * thing to wire, which is how one of them ends up null in one product.
+     */
+    private Future<org.werkpages.repository.SearchObservationRepository> observationRepoFor() {
+        return Future.succeededFuture(discovery == null ? null : discovery.observations());
+    }
+
     /** Wires in the interview restore. Chainable, like {@code withCompanyReviews}. */
     public MaintenanceSweep withInterviews(org.werkpages.repository.InterviewRepository repo) {
         this.interviewRepo = repo;
@@ -331,7 +448,42 @@ public class MaintenanceSweep {
                   somebody redeployed: one batch 60 seconds after boot, then nothing for 24 hours.
                   Leaving it here as well would have the two timers judging the same rows.
                 */
+                /*
+                  THE DISCOVERY PIPELINE'S DAILY HOUSEKEEPING, as distinct from its two-minute
+                  queue work. Retention, expiry, reservation recovery and the drift check all
+                  belong on a daily clock, and giving them a fourth timer would be a fourth thing
+                  to forget.
+                */
+                sweepDiscoveryMaintenance(),
                 resolveBrands()))
+            .mapEmpty();
+    }
+
+    /**
+     * Retention, expiry, reservation recovery and the dual-write drift check.
+     *
+     * <p>Each step recovers on its own, so one failure does not take the others with it. The drift
+     * check in particular must run even on a day when something else is broken: the risk it guards
+     * is that the observation path stops silently, and a check that only runs when everything else
+     * is healthy is a check that is absent exactly when it is needed.
+     */
+    private Future<Void> sweepDiscoveryMaintenance() {
+        if (discovery == null) return Future.succeededFuture();
+        return Future.join(List.of(
+                discovery.sweepObservationRetention()
+                    .onSuccess(n -> { if (n > 0) System.out.println(
+                        "\u00b7 discovery: " + n + " observation payloads past retention removed"); })
+                    .otherwise(0),
+                discovery.expireCandidates()
+                    .onSuccess(n -> { if (n > 0) System.out.println(
+                        "\u00b7 discovery: " + n + " candidates expired, publishing nothing"); })
+                    .otherwise(0),
+                discovery.recoverReservations()
+                    .onSuccess(counts -> { if (counts[0] + counts[1] > 0) System.out.println(
+                        "\u00b7 discovery: " + counts[0] + " reservations released, "
+                        + counts[1] + " settled at maximum"); })
+                    .otherwise(new int[]{0, 0}),
+                discovery.reconcileDualWrite(24).otherwise((io.vertx.sqlclient.Row) null)))
             .mapEmpty();
     }
 

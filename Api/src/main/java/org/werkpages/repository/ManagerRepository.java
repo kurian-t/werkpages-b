@@ -136,6 +136,19 @@ public class ManagerRepository {
                     ) ORDER BY ch2.start_date DESC NULLS LAST) AS career_history
                 FROM career_history ch2
                 LEFT JOIN companies cc ON cc.id = ch2.company_id
+                /*
+                  A ROLE THE PIPELINE RESEARCHED IS NOT HISTORY YET (V128).
+
+                  This aggregate had no state predicate, so a career_history row the discovery
+                  pipeline proposed from a retrieved source appeared in the PUBLIC careerHistory
+                  array the moment it was written, indistinguishable from accepted history.
+
+                  Names source AND state, so a CONTRIBUTOR's proposal is untouched: that is a
+                  person standing behind a claim about a job they held, and whether an unaccepted
+                  one should be public predates this by a year. Accepting a researched row clears
+                  the predicate by changing state alone.
+                */
+                WHERE NOT career_row_is_unaccepted_research(ch2.state, ch2.source)
                 GROUP BY ch2.manager_id
             ) ch ON ch.manager_id = m.id
             LEFT JOIN (
@@ -755,35 +768,75 @@ public class ManagerRepository {
     }
 
     /**
-     * Managers nothing has judged yet, oldest first.
+     * The NEW-SUBMISSION workstream: pending managers nothing has judged yet, oldest first.
      *
-     * <p>Pending AND live. A ghost is already published, so a verdict on one can only raise a
-     * flag for a person to read; that is still worth having, because today nothing looks at a
-     * ghost at all. {@code auto_reviewed_at IS NULL} is the whole predicate and the partial
-     * index V121 adds is on exactly it, so the query reads the unjudged tail rather than the
-     * table.
+     * <h2>This predicate is the $30 bug</h2>
+     *
+     * <p>It read {@code approval_status IN ('pending_approval', 'approved', 'ghost')}. This
+     * database holds roughly four thousand approved and ghost managers from a one-off
+     * government-records import, every one of them older than every pending submission and none
+     * of them judged. So the sweep cleared the pending queue in its first twenty minutes and
+     * then spent four hours judging profiles that were ALREADY PUBLISHED, where an {@code
+     * approve} verdict does nothing at all - the {@code approve / acted = false} rows. Measured
+     * on 2026-12-02: 1,098 verdicts, about $30, of which roughly 950 were of that kind, and
+     * ~3,000 rows of the same remained.
+     *
+     * <p>Sorting pending first was the previous attempt at this and it was not enough: it fixed
+     * the order and left the scope, so the job still walked into the published backlog the
+     * moment the queue was empty, which on a 132-row queue is immediately.
+     *
+     * <p><b>Reviewing published profiles is still worth doing</b> and is NOT deleted - see
+     * {@link #findPublishedAwaitingQualityReview}. It is a separate workstream with its own
+     * budget, its own schedule and narrower permitted actions, because a correction to a live
+     * profile changes what the directory asserts about a real person. Collapsing the two into one
+     * job with one budget is what made the expensive half invisible.
      *
      * <p>Rejected rows are left out: nobody is going to publish one, so judging it spends money
      * to answer a question with no consequence.
-     *
-     * <p><b>PENDING SORTS FIRST, and that clause is a bug fix.</b> The order was {@code created_at}
-     * alone, and this database holds roughly four thousand approved and ghost managers from a
-     * one-off government-records import, all of them older than every pending submission. So the
-     * fifty oldest unjudged rows were fifty profiles that were already public, the whole nightly
-     * batch went on those, and the admin queue got no verdicts at all - about eighty passes before
-     * it would have reached the first pending row, paying the model nightly to judge profiles
-     * nobody was about to publish. It reported as "no AI messages on the managers" with nothing in
-     * any log, because the sweep ran perfectly on the wrong fifty.
-     *
-     * <p>{@code created_at} still orders within each group, so it is oldest-submission-first inside
-     * the queue, which is the order the queue is worked in.
      */
     public Future<java.util.List<Long>> findAwaitingAutoReview(int limit) {
         return db.preparedQuery("""
                 SELECT id FROM managers
                  WHERE auto_reviewed_at IS NULL
-                   AND approval_status IN ('pending_approval', 'approved', 'ghost')
-                 ORDER BY (approval_status <> 'pending_approval'), created_at
+                   AND approval_status = 'pending_approval'
+                 ORDER BY created_at
+                 LIMIT $1
+                """)
+            .execute(Tuple.of(limit))
+            .map(rows -> {
+                java.util.List<Long> out = new java.util.ArrayList<>();
+                for (Row r : rows) out.add(r.getLong("id"));
+                return out;
+            });
+    }
+
+    /**
+     * The PUBLISHED-PROFILE QUALITY workstream: live rows nothing has judged yet, oldest first.
+     *
+     * <p>Split out of {@link #findAwaitingAutoReview(int)} on 2026-12-02. Judging an already
+     * published profile is a different job with a different value and a different risk:
+     *
+     * <ul>
+     *   <li>an {@code approve} verdict on a live row changes nothing, so it buys nothing - that
+     *       is the shape roughly 950 of the first 1,098 purchased verdicts had;</li>
+     *   <li>a {@code reject} or a correction on a live row changes what the directory asserts
+     *       about a real person, so it must not be acted on automatically;</li>
+     *   <li>there are about four thousand of these from the one-off government-records import,
+     *       so the work is bounded and large rather than arriving a few rows at a time.</li>
+     * </ul>
+     *
+     * <p><b>Nothing calls this yet, by design.</b> It exists so the capability is not deleted
+     * along with the bug, and it stays uncalled until the workstream has its own budget, its own
+     * schedule and a decided set of permitted actions. Do not wire it into the pending sweep: one
+     * job with one budget over both populations is exactly what made the expensive half
+     * invisible.
+     */
+    public Future<java.util.List<Long>> findPublishedAwaitingQualityReview(int limit) {
+        return db.preparedQuery("""
+                SELECT id FROM managers
+                 WHERE auto_reviewed_at IS NULL
+                   AND approval_status IN ('approved', 'ghost')
+                 ORDER BY created_at
                  LIMIT $1
                 """)
             .execute(Tuple.of(limit))
@@ -1087,6 +1140,8 @@ public class ManagerRepository {
         return db.preparedQuery("""
                 SELECT company, title, start_date, end_date
                 FROM career_history WHERE manager_id = $1
+                  -- V128: a researched proposal is not history until accepted. See the aggregate.
+                  AND NOT career_row_is_unaccepted_research(state, source)
                 -- NULLS LAST, so an undated employment reads as the OLDEST in this
                 -- newest-first list rather than the newest. Without it PostgreSQL's
                 -- DESC default is NULLS FIRST, which put a row nobody has dated at the
@@ -1109,6 +1164,8 @@ public class ManagerRepository {
                 SELECT id, company, company_id, title, start_date, end_date
                   FROM career_history
                  WHERE manager_id = $1 AND end_date IS NULL
+                   -- V128: a researched proposal has no end date and would read as the open role.
+                   AND NOT career_row_is_unaccepted_research(state, source)
                  ORDER BY start_date DESC NULLS LAST
                  LIMIT 1
                 """)
@@ -1151,6 +1208,15 @@ public class ManagerRepository {
                                manager_id, company, company_id, title, end_date
                           FROM career_history
                          WHERE manager_id = $1
+                           /*
+                             AND IT CERTAINLY DOES NOT DECIDE THE HEADLINE (V128).
+
+                             This ordering puts open roles first, and a researched proposal has no
+                             end date, so on a manager with no other open role it WON and rewrote
+                             managers.company, managers.title and managers.status. The public
+                             headline, taken from a web page, with nobody having agreed to it.
+                           */
+                           AND NOT career_row_is_unaccepted_research(state, source)
                          ORDER BY manager_id,
                                   (end_date IS NULL) DESC,
                                   start_date DESC NULLS LAST,
@@ -1175,6 +1241,11 @@ public class ManagerRepository {
         return db.preparedQuery("""
                 SELECT start_date FROM career_history
                 WHERE manager_id = $1 AND end_date IS NULL
+                  /*
+                    V128. Without this a researched proposal read as the current role, so a
+                    genuinely newer role was then judged OLDER than it and refused the headline.
+                  */
+                  AND NOT career_row_is_unaccepted_research(state, source)
                 ORDER BY start_date DESC NULLS LAST
                 LIMIT 1
                 """)
@@ -2247,7 +2318,16 @@ public class ManagerRepository {
                             $7,$8,$9,$10,now(),now())
                     RETURNING *
                     """)
-            .execute(Tuple.of(name, company.trim(), title.trim(), country.trim(), state, city, logoUrl, companyId, slug, captureToken))
+            /*
+              country GUARDED, like createPending does it. This read country.trim() directly and
+              threw a NullPointerException on a capture with no country - latent until the search
+              capture started calling this method, because the ghost path it was written for always
+              carries a Cloudflare country. managers.country is NOT NULL, so "" is the same answer
+              createPending gives for the same input.
+            */
+            .execute(Tuple.of(name, company.trim(), title.trim(),
+                              country != null ? country.trim() : "",
+                              state, city, logoUrl, companyId, slug, captureToken))
             .map(rows -> rows.iterator().next());
     }
 
@@ -3008,9 +3088,19 @@ public class ManagerRepository {
      * employment a search-created manager has, and hiding it would make the person look like they
      * had never worked anywhere.
      *
-     * <p>Rejected and superseded roles are excluded. A contributor must not be offered an
-     * employment a moderator has already refused, which is the reuse that quietly undid a
-     * rejection.
+     * <p>Rejected and superseded roles are excluded, for two different reasons.
+     *
+     * <p><b>Rejected</b>, because a contributor must not be offered an employment a moderator has
+     * already refused, which is the reuse that quietly undid a rejection.
+     *
+     * <p><b>Superseded</b>, because it is the SAME EMPLOYMENT as its survivor and offering both
+     * would show one job twice - which is exactly the duplicate a merge-driven supersession had
+     * just removed. This is not the same thing as a superseded role being unrateable. A selection
+     * naming one is <b>redirected</b> to {@code surviving_role()} by
+     * {@code RoleClaimService.resolveBySelection} rather than refused: that id can only arrive
+     * from a list loaded before the change, so it says which job the contributor means, and
+     * refusing it threw away a finished rating because a moderator had corrected a typo while they
+     * were typing. See V127.
      */
 
     /**
@@ -3084,6 +3174,18 @@ public class ManagerRepository {
                   LEFT JOIN companies cc ON cc.id = ch.company_id
                  WHERE ch.manager_id = ANY($1)
                    AND ch.state IN ('proposed','accepted')
+                   /*
+                     A PROPOSED ROLE IS OFFERED BECAUSE SOMEBODY PROPOSED IT. A researched one was
+                     proposed by nobody.
+
+                     'proposed' is offered deliberately: a contributor's account of a job is often
+                     exactly the job they are about to rate, and the form says it is held for
+                     review. A row the discovery pipeline inferred from a search result carries no
+                     such account, and offering it would invite a rating against an employment the
+                     platform invented. Once a moderator accepts it, it is an ordinary accepted row
+                     and is offered like any other. V128.
+                   */
+                   AND NOT career_row_is_unaccepted_research(ch.state, ch.source)
                 UNION ALL
                 SELECT m.id,
                        NULL::BIGINT   AS role_id,
@@ -3260,6 +3362,27 @@ public class ManagerRepository {
      * search allowed, which is far better than an error on a path whose whole contract is to be
      * invisible.
      */
+    /**
+     * Pairs a legacy capture row with the observation the same request wrote.
+     *
+     * <p>Best effort, like {@code recordUnknownSearch}: the manager row is already written and a
+     * failure to tag it must not fail the search. A lost tag costs one row of reconciliation
+     * coverage, which reads as drift and is the conservative direction - a pairing mechanism that
+     * recovered by claiming success would hide exactly what it exists to find.
+     *
+     * <p>A separate statement rather than a column on the INSERT, deliberately: {@code createPending}
+     * is reached by the add form, the admin paths, the drop-off capture and RateMyManagers, and
+     * widening its signature for a transitional telemetry column would touch every one of them.
+     */
+    public Future<Void> setCaptureCorrelation(Long managerId, java.util.UUID correlationId) {
+        if (managerId == null || correlationId == null) return Future.succeededFuture();
+        return db.preparedQuery(
+                "UPDATE managers SET capture_correlation_id = $2 WHERE id = $1")
+            .execute(Tuple.of(managerId, correlationId))
+            .<Void>mapEmpty()
+            .otherwise((Void) null);
+    }
+
     public Future<Void> recordUnknownSearch(java.util.UUID userId, String clientIp, Long managerId) {
         String hash = hashSearchAddress(clientIp);
         if (userId == null && hash == null) return Future.succeededFuture();
@@ -3269,5 +3392,4 @@ public class ManagerRepository {
             .map(rows -> (Void) null)
             .otherwise((Void) null);
     }
-
 }

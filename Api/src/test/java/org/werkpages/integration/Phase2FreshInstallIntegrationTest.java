@@ -316,7 +316,81 @@ class Phase2FreshInstallIntegrationTest {
         //
         // RateMyManagers reads managers.title and writes it on submission; nothing it writes can
         // violate anything here, because the migration adds no constraint.
-        assertEquals("119", await(pool.query("""
+        //
+        // V120, 2026-11-28. Acknowledged. Moves V119's rule from a one-off backfill into a BEFORE
+        // INSERT/UPDATE trigger, so every writer passes through it: the add form, the search
+        // paths, the admin edit, RateMyManagers, a psql session. A title whose normalised key
+        // matches exactly one job_titles row is stored in THAT row's spelling.
+        //
+        // The consequence for RMM is a rewrite, not a refusal: a title it writes may come back
+        // spelled differently from what it sent, and nothing it can write is rejected. Two tests
+        // that predate this still assert the pre-V120 reading and are listed in the
+        // implementation report rather than changed here.
+        //
+        // V121, 2026-11-30. Acknowledged. manager_auto_reviews plus managers.auto_reviewed_at and
+        // auto_review_outcome. Audit only: one row per verdict with its model, prompt version and
+        // token counts, and nothing in it is read by any public query. Adds a partial index on
+        // auto_reviewed_at IS NULL, which is the unjudged tail the sweep reads.
+        //
+        // V122, 2026-12-01. Acknowledged. unknown_search_quota, bounding how many unknown-manager
+        // searches one address may record in 24 hours. New table, no change to a shared one, and
+        // the path it limits writes pending rows that were never served to a visitor.
+        //
+        // V123, 2026-12-02. Acknowledged. search_observations and identity_suppressions, both new
+        // tables that no existing consumer reads. The first is a 7-day working buffer of what
+        // visitors typed and renders no tile, which is section 41's invariant holding trivially
+        // because an observation is not a manager. The second is the list of identities the
+        // discovery pipeline must never reconstruct, consulted at retrieval.
+        //
+        // V124, 2026-12-02. Acknowledged. manager_candidates and candidate_observations. A
+        // candidate is NOT a manager: it publishes nothing, carries no ratings and is invisible to
+        // every public surface. It references managers(id) with ON DELETE SET NULL, so deleting a
+        // manager cannot be blocked by a candidate pointing at it.
+        //
+        // V125, 2026-12-02. Acknowledged. candidate_evidence, candidate_decisions, ai_budget_days
+        // and the dispatch columns on ai_budget_reservations. All new, all unread by RMM's
+        // existing queries, and ai_budget_days carries the hard daily spend cap that the
+        // 2026-12-02 run - 1,098 verdicts, about $30, roughly 950 of them on already-published
+        // rows - demonstrated the absence of.
+        // V126, 2026-12-02. Acknowledged. candidate_evidence gains passage_verified, verification,
+        // verified_at and http_status, and a fourth outcome, 'unverified'. A 'supports' row now
+        // REQUIRES a retrieved passage: the gap it closes is a row whose url came from a search
+        // result and whose excerpt is the model's own prose, which read exactly like evidence and
+        // had never been read from. Four defaulted or nullable columns on a table V125 created and
+        // nothing outside this pipeline reads.
+        //
+        // V127, 2026-12-02. Acknowledged. surviving_role(), the role_claims attribution trigger,
+        // and a RELAXED claim_canonicalization_is_complete so a platform redirect needs no actor.
+        // A superseded employment now accepts a new rating on its survivor instead of refusing the
+        // selection - a contributor was losing a finished rating because a moderator had corrected
+        // a typo while they were typing. A relaxation cannot be violated by an existing row, and
+        // the triggers fire only on a write that CHANGES resolved_role_id, so a claim resolved
+        // before a later supersession keeps its attribution and stays editable.
+        // V128, 2026-12-03. Acknowledged. career_row_is_unaccepted_research(), one shared named
+        // predicate and nothing else: no column, no constraint, no data change. It keeps a
+        // career_history row the discovery pipeline proposed out of the public career list, out of
+        // the headline, out of the current-role test and out of the role picker until a moderator
+        // accepts it. Four readers filtered on manager_id and not on state, so such a row was
+        // public the moment it was written and on a manager with no other open role it took over
+        // managers.company, managers.title and managers.status. The predicate names source AND
+        // state, so a CONTRIBUTOR's proposal is untouched.
+        /*
+          V129 adds start_precision and end_precision to career_history, nullable with no default.
+          Research can now establish WHEN an employment began, from a sentence retrieved from a
+          page, and a page very often gives only a year: start_date is a timestamptz, so storing
+          2016 as 2016-01-01 would make a year indistinguishable from a stated first of January,
+          both to a reader and to the admin merge that compares start_day.
+        */
+        /*
+          V130 adds the "AI processing" switch to platform_settings: the boolean, who last changed
+          it and when. A row rather than an environment variable, because an operator watching
+          spend needs to pause paid calls without a restart and have it survive the next one.
+
+          THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129 and now 130 during
+          this work, which is the test doing its job: the head is asserted so that a migration
+          added without being thought about shows up here.
+        */
+        assertEquals("130", await(pool.query("""
                 SELECT version FROM flyway_schema_history
                  WHERE success AND version IS NOT NULL
                  ORDER BY installed_rank DESC LIMIT 1

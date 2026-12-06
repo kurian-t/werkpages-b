@@ -1008,7 +1008,9 @@ public final class ManagerMergeService {
                     "SELECT id FROM managers WHERE id = $1 FOR UPDATE")
                 .execute(Tuple.of(managerId)))
             .compose(v -> conn.preparedQuery("""
-                    SELECT id, manager_id, company_id, state FROM career_history
+                    SELECT id, manager_id, company_id, state, title,
+                           period_known, start_day
+                      FROM career_history
                      WHERE id IN ($1, $2) ORDER BY id FOR UPDATE
                     """).execute(Tuple.of(keepRoleId, supersededRoleId)))
             .compose(roles -> {
@@ -1017,13 +1019,25 @@ public final class ManagerMergeService {
                         "One or both roles no longer exist, so nothing was merged."));
                 }
                 Long keepCompany = null, goneCompany = null;
+                String keepTitle = null, goneTitle = null;
+                boolean keepPeriodKnown = false, gonePeriodKnown = false;
+                java.time.LocalDate keepStart = null, goneStart = null;
                 for (Row r : roles) {
                     if (r.getLong("manager_id") != managerId) {
                         return Future.failedFuture(new IllegalStateException(
                             "Both roles must belong to the same manager."));
                     }
-                    if (r.getLong("id") == keepRoleId) keepCompany = r.getLong("company_id");
-                    else goneCompany = r.getLong("company_id");
+                    if (r.getLong("id") == keepRoleId) {
+                        keepCompany     = r.getLong("company_id");
+                        keepTitle       = r.getString("title");
+                        keepPeriodKnown = Boolean.TRUE.equals(r.getBoolean("period_known"));
+                        keepStart       = r.getLocalDate("start_day");
+                    } else {
+                        goneCompany     = r.getLong("company_id");
+                        goneTitle       = r.getString("title");
+                        gonePeriodKnown = Boolean.TRUE.equals(r.getBoolean("period_known"));
+                        goneStart       = r.getLocalDate("start_day");
+                    }
                 }
                 // The employer is part of an employment's identity, and claim_resolved_role_matches
                 // keys on it. Merging across employers would silently move a rating's attribution
@@ -1033,6 +1047,62 @@ public final class ManagerMergeService {
                     return Future.failedFuture(new IllegalStateException(
                         "These roles are at different employers and cannot be merged. Correct the "
                         + "employer on one of them first."));
+                }
+                /*
+                  AND THE EMPLOYER ALONE DOES NOT ESTABLISH THAT TWO ROWS ARE ONE EMPLOYMENT.
+
+                  This check did not exist. The four above let an admin merge "Dispatch Manager"
+                  into "Dispatch Director" at one employer, and redirectClaims below then sets
+                  resolved_role_id = equivalent_role for every claim on the absorbed row - so
+                  every rating of the manager job was reattributed to the director job, live, with
+                  nothing in the audit saying a different job had been named.
+
+                  A PROMOTION IS THE ORDINARY CASE of two rows at one employer that are two
+                  different jobs, and it is the case the attribution most has to survive: an
+                  opinion about somebody as Engineering Manager from 2020 to 2023 is not an
+                  opinion about the Engineering Director they became.
+
+                  No test saw it because every other role-merge test seeds both rows with the SAME
+                  title, so the suite exercised the merge thoroughly and never asked the question.
+
+                  WHY THE TITLE ALONE IS NOT THE TEST EITHER, and this is the part worth
+                  reading before tightening it further. An admin merging a duplicate very often
+                  has two rows whose WORDING differs completely and which are still one job:
+                  "Depot Supervisor" and "Dispatch Lead" recorded for the same employment, one of
+                  them simply wrong. Refusing on unequal titles would block the single most common
+                  legitimate use of this operation, which is why the first attempt at this guard
+                  was wrong and why ModerationIntegrationTest caught it.
+
+                  What separates the two cases is the DATES, which is exactly what the manager
+                  merge already keys on (company_id + title_key + start_day, both periods known).
+                  Two rows with two different KNOWN start days are two successive jobs. Two rows
+                  sharing a start day, or either period unknown, are one employment recorded
+                  twice. So the refusal is: the titles name different jobs AND the dates
+                  positively say these are two of them.
+
+                  sameRole, not title_key equality, so that "Ops Director" and "Director of
+                  Operations" pass as one job spelled two ways. It is the same helper the
+                  correction path uses, so the two notions of "the same role" cannot drift apart.
+
+                  WHAT THIS DOES NOT CATCH, stated rather than glossed: a promotion where the
+                  later role carries no dates is indistinguishable, from the data alone, from a
+                  duplicate with the wrong title, and it is allowed. The data has to say "two
+                  jobs" before the platform overrides an admin who has deliberately chosen two
+                  rows. Where it does say so, the admin's route is to correct the title or the
+                  dates FIRST, through the career editor's 'correct' intent, which keeps the row
+                  id and so leaves every rating attached by construction.
+                */
+                boolean titlesNameOneJob = TitleEquivalence.sameRole(keepTitle, goneTitle);
+                boolean datesSayTwoJobs  = keepPeriodKnown && gonePeriodKnown
+                                        && keepStart != null && goneStart != null
+                                        && !keepStart.equals(goneStart);
+                if (!titlesNameOneJob && datesSayTwoJobs) {
+                    return Future.failedFuture(new IllegalStateException(
+                        "\"" + goneTitle + "\" (from " + goneStart + ") and \"" + keepTitle
+                        + "\" (from " + keepStart + ") are different jobs at this employer, not "
+                        + "one job recorded twice, so merging them would move the ratings of one "
+                        + "onto the other. If they are the same job, correct the title or the "
+                        + "dates on one of them first, then merge."));
                 }
                 return conn.preparedQuery("""
                         SELECT id FROM role_claims WHERE manager_id = $1 ORDER BY id FOR UPDATE

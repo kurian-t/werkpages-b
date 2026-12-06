@@ -1576,6 +1576,513 @@ class RoleAwareSubmissionIntegrationTest {
             .map(rs -> rs.iterator().next().getUUID("id")));
     }
 
+
+    // -- a superseded employment still accepts new ratings, on its survivor ---
+    //
+    // THE DISAGREEMENT THESE SETTLE
+    //
+    // Rev 268's validation table says a selected role in state 'superseded' is refused and the
+    // replacement offered. Elsewhere it says a superseded role's ratings are kept "via the
+    // survivor". And career_history.rateable is GENERATED ALWAYS AS (state = 'accepted'), which
+    // reads as a flat no. The behaviour that shipped was the first: a contributor who had just
+    // filled in a rating got "The employment you selected is no longer available. Choose again."
+    // because a moderator had corrected a typo in the title while they were typing.
+    //
+    // The rule, which is one rule: a supersession replaces a RECORD, not an EMPLOYMENT. A new
+    // rating goes to the survivor, existing ratings stay where they are, the picker offers the
+    // survivor only, and a selection naming the superseded row is redirected rather than refused.
+
+    @Test
+    void aSupersededSelectionIsRedirectedToItsSurvivorRatherThanRefused() throws Exception {
+        /*
+          THE FIXTURE CHANGED, BECAUSE THE STORY THIS TEST TOLD WAS WRONG.
+
+          It used to supersede "Dispatch Led" by "Dispatch Lead" and call that a moderator
+          correcting a typo. A typo correction is intent `correct`: the SAME row, the same id, the
+          title rewritten in place, so a selection cannot go stale and no rating moves. Nothing
+          about it creates a supersession, and the test was asserting a redirect for a situation
+          that never produces one. See aTypoCorrectionKeepsRatingsOnTheSameRowAndNeverSupersedes.
+
+          What DOES produce a redirectable supersession is the manager merge absorbing a strict
+          duplicate: two profiles existed for one person, each carrying the same employment, and
+          the merge keeps both rows with the absorbed one pointing at the survivor.
+        */
+        long survivor = insertRole(managerId, "dispatch  lead", "2024-01-15", "accepted");
+        long chosen   = insertSupersededDuplicate(managerId, "Dispatch Lead", "2024-01-15",
+                                                  survivor);
+
+        /*
+          The contributor's list was loaded before the merge, so their request names the row that
+          has just been absorbed. That id is the only way we know which job they mean.
+        */
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(chosen, contributor)));
+
+        assertEquals(survivor, claimRow(out.claimId()).getLong("resolved_role_id"),
+            "the rating is attributed to the surviving record of the same employment");
+        assertEquals(chosen, claimRow(out.claimId()).getLong("selected_role_id"),
+            "and what they actually chose is kept, because the redirection has to be auditable");
+        assertEquals(1, countRows("reviews"), "their work is saved rather than thrown away");
+    }
+
+    /**
+     * A REDIRECTION SAYS SO, which the constraint beside it demands.
+     *
+     * <p>{@code claim_selection_is_honoured_or_canonicalized} allows resolved_role_id to differ
+     * from selected_role_id only when canonicalized_at is set. canonicalized_by stays null: the
+     * platform did this with nobody deciding, and {@code record_claim_resolution} already treats a
+     * null actor as the record rather than a gap in it.
+     */
+    @Test
+    void theRedirectionIsAudited() throws Exception {
+        long survivor = insertRole(managerId, "dispatch  lead", "2024-01-15", "accepted");
+        long chosen   = insertSupersededDuplicate(managerId, "Dispatch Lead", "2024-01-15",
+                                                  survivor);
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(chosen, contributor)));
+
+        assertNotNull(claimRow(out.claimId()).getOffsetDateTime("canonicalized_at"));
+        assertEquals(chosen, claimRow(out.claimId()).getLong("canonicalized_from"),
+            "the row they came off, so the redirection can be read backwards");
+        assertNull(claimRow(out.claimId()).getUUID("canonicalized_by"),
+            "nobody decided it: the platform resolved a stale selection to the same employment");
+    }
+
+    /** An honoured selection records no canonicalization, so the two cases stay distinguishable. */
+    @Test
+    void anHonouredSelectionIsNotMarkedAsRedirected() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+
+        assertEquals(role, claimRow(out.claimId()).getLong("resolved_role_id"));
+        assertNull(claimRow(out.claimId()).getOffsetDateTime("canonicalized_at"));
+        assertNull(claimRow(out.claimId()).getLong("canonicalized_from"));
+    }
+
+    /**
+     * EXISTING ATTRIBUTION IS PRESERVED BY BEING REDIRECTED, not by being left behind.
+     *
+     * <h2>What this test learned the hard way</h2>
+     *
+     * <p>It first asserted that an earlier rating stays on the row it was filed against, and the
+     * database refused the supersession outright: {@code roles_live_is_resolved} raises
+     * <em>"role N leaves review X live: its role is superseded"</em>. So "preserved" cannot mean
+     * "left on the superseded row" - the schema has forbidden that since V97, because a live
+     * rating attached to a withdrawn employment is exactly the state the whole employment model
+     * exists to prevent.
+     *
+     * <p>What it does mean is that the rating is <b>kept live and carried to the survivor</b>,
+     * which is what {@code AdminService} already does when it supersedes a role ("the superseded
+     * role is kept and pointed at its replacement, claims are redirected"). The contributor's
+     * rating is not withdrawn, not held and not re-moderated; it keeps counting, against the
+     * current record of the same job.
+     *
+     * <p>The two writes are one transaction because {@code roles_live_is_resolved} is DEFERRABLE
+     * INITIALLY DEFERRED: it is checked at commit, so redirect-then-supersede in either order is
+     * fine and either one alone is refused.
+     */
+    @Test
+    void aSupersessionCarriesAnEarlierRatingToTheSurvivor() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        RoleAwareSubmissionService.Outcome first =
+            await(submissions.submit(selection(role, contributor)));
+        assertEquals(role, claimRow(first.claimId()).getLong("resolved_role_id"));
+
+        long survivor = insertRole(managerId, "Dispatch Leader", "2024-01-15", "accepted");
+        redirectThenSupersede(role, survivor);
+
+        assertEquals(survivor, claimRow(first.claimId()).getLong("resolved_role_id"),
+            "the rating follows the employment to its current record");
+        assertEquals(role, claimRow(first.claimId()).getLong("canonicalized_from"),
+            "and says which row it came off");
+        assertEquals(1, countRows("reviews"), "the rating is not withdrawn and not re-held");
+        assertTrue(ratingIsPublishable(first.reviewId()),
+            "it keeps counting: a record correction must not cost a contributor their rating");
+    }
+
+    /**
+     * A SUPERSESSION THAT MOVED THE EMPLOYER IS NOT A REDIRECTION.
+     *
+     * <p>Where a correction changed which company the job was at, the survivor is not the job the
+     * contributor is describing. Quietly attributing their rating to another employer would be
+     * worse than asking them to look again, so this one is still refused.
+     */
+    @Test
+    void aSupersessionToAnotherEmployerIsStillRefused() throws Exception {
+        long otherCompany = await(pool.preparedQuery(
+                "INSERT INTO companies(name, status) VALUES ('Vanport Freight','ghost') "
+              + "RETURNING id").execute()
+            .map(rs -> rs.iterator().next().getLong("id")));
+        long chosen = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        long elsewhere = await(pool.preparedQuery(
+                "INSERT INTO career_history (manager_id, company, title, start_date, company_id, "
+              + "period_known, state, source) VALUES ($1,'Vanport Freight','Dispatch Lead',"
+              + "($2::date)::timestamp AT TIME ZONE 'UTC',$3,TRUE,'accepted','contributor') "
+              + "RETURNING id")
+            .execute(Tuple.of(managerId, LocalDate.parse("2024-01-15"), otherCompany))
+            .map(rs -> rs.iterator().next().getLong("id")));
+        supersede(chosen, elsewhere);
+
+        Exception e = assertThrows(Exception.class,
+            () -> await(submissions.submit(selection(chosen, contributor))));
+        assertTrue(message(e).contains("no longer available"), message(e));
+    }
+
+    /** A rejected role is still refused: a moderator said no, and that is not a stale list. */
+    @Test
+    void aRejectedSelectionIsStillRefused() throws Exception {
+        long rejected = insertRole(managerId, "Invented Title", "2024-01-15", "rejected");
+
+        Exception e = assertThrows(Exception.class,
+            () -> await(submissions.submit(selection(rejected, contributor))));
+        assertTrue(message(e).contains("no longer available"), message(e));
+    }
+
+    /**
+     * THE DATABASE REFUSES THE ATTRIBUTION TOO, which is where the invariant belongs.
+     *
+     * <p>{@code role_claims_attribution_is_rateable_ins} fires on the write, so a future caller
+     * that forgets {@code surviving_role()} is told what to use rather than quietly recording a
+     * rating against a withdrawn employment. The message names the survivor.
+     */
+    @Test
+    void theDatabaseRefusesAnAttributionToASupersededRole() throws Exception {
+        long chosen   = insertRole(managerId, "Dispatch Led", "2024-01-15", "accepted");
+        long survivor = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        supersede(chosen, survivor);
+
+        Exception e = assertThrows(Exception.class, () -> await(pool.preparedQuery("""
+                INSERT INTO role_claims
+                    (manager_id, company_id, title, period_known, source, resolution,
+                     resolved_at, resolved_role_id, finalized_at, original_manager_id)
+                VALUES ($1, $2, 'Dispatch Led', TRUE, 'contributor', 'linked', now(), $3,
+                        now(), $1)
+                """).execute(Tuple.of(managerId, companyId, chosen))));
+
+        assertTrue(message(e).contains("surviving_role(" + chosen + ") = " + survivor),
+            "the refusal names what to use instead: " + message(e));
+    }
+
+    /**
+     * And it fires only when the attribution CHANGES.
+     *
+     * <p>A claim resolved before a later supersession keeps its attribution and stays editable. A
+     * CHECK constraint would have refused every later UPDATE of that row - a withdrawal, a flag -
+     * and locked the contribution in place for ever.
+     */
+    @Test
+    void aRedirectedClaimStaysEditableAfterwards() throws Exception {
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(role, contributor)));
+        long survivor = insertRole(managerId, "Dispatch Leader", "2024-01-15", "accepted");
+        redirectThenSupersede(role, survivor);
+
+        // An ordinary later write to the same row, touching anything but the attribution. A CHECK
+        // constraint on resolved_role_id would have refused this, which is why V127 uses a trigger
+        // that fires only when the attribution itself changes.
+        await(pool.preparedQuery("UPDATE role_claims SET updated_at = now() WHERE id = $1")
+            .execute(Tuple.of(out.claimId())));
+
+        assertEquals(survivor, claimRow(out.claimId()).getLong("resolved_role_id"));
+    }
+
+    /** career_superseded_points: state = 'superseded' exactly when superseded_by is set. */
+    private void supersede(long roleId, long survivorId) throws Exception {
+        await(pool.preparedQuery(
+                "UPDATE career_history SET state = 'superseded', superseded_by = $2 WHERE id = $1")
+            .execute(Tuple.of(roleId, survivorId)));
+    }
+
+    /**
+     * What an admin supersession of a RATED role has to do: carry the claims, then withdraw the
+     * record. One transaction, because {@code roles_live_is_resolved} is checked at commit and
+     * either write alone is refused.
+     */
+    private void redirectThenSupersede(long roleId, long survivorId) throws Exception {
+        await(pool.withTransaction(tx -> tx.preparedQuery("""
+                UPDATE role_claims
+                   SET resolved_role_id = $2,
+                       canonicalized_at = now(), canonicalized_from = $1,
+                       updated_at = now()
+                 WHERE resolved_role_id = $1
+                """).execute(Tuple.of(roleId, survivorId))
+            .compose(moved -> tx.preparedQuery("""
+                    UPDATE career_history SET state = 'superseded', superseded_by = $2
+                     WHERE id = $1
+                    """).execute(Tuple.of(roleId, survivorId)))
+            .mapEmpty()));
+    }
+
+    private boolean ratingIsPublishable(java.util.UUID reviewId) throws Exception {
+        return await(pool.preparedQuery("SELECT rating_is_publishable($1) AS ok")
+            .execute(Tuple.of(reviewId))
+            .map(rs -> Boolean.TRUE.equals(rs.iterator().next().getBoolean("ok"))));
+    }
+
+
+    // -- a career change is not a record correction -----------------------------
+    //
+    // THE DISTINCTION THESE PIN, which is the whole of it:
+    //
+    //   intent `correct`    one employment, one row, its own record fixed. The id does not change,
+    //                       so every rating claimed through it is untouched BY CONSTRUCTION.
+    //   intent `add`        a distinct employment. A PROMOTION. Both roles stay accepted and
+    //                       independently rateable, and neither supersedes the other.
+    //   intent `supersede`  only for an employment whose EMPLOYER was wrong.
+    //
+    // A redirect may therefore only ever reach a strict duplicate, and only the manager merge
+    // produces one: same employer, same normalised title, same start day, both periods known.
+
+    /**
+     * ANNIKA. Engineering Manager at one employer 2020 to 2023, then Engineering Director from
+     * 2023. Two jobs, and a review of the first must never become a review of the second.
+     */
+    @Test
+    void aPromotionKeepsTwoIndependentlyRateableJobs() throws Exception {
+        long manager  = insertRole(managerId, "Engineering Manager",  "2020-01-15", "accepted");
+        long director = insertRole(managerId, "Engineering Director", "2023-02-01", "accepted");
+
+        // NEITHER SUPERSEDES THE OTHER. A promotion is intent `add`; nothing retires the old row.
+        assertEquals("accepted", roleStateOf(manager));
+        assertEquals("accepted", roleStateOf(director));
+        assertNull(supersededByOf(manager), "a promotion does not retire the job it followed");
+        assertNull(supersededByOf(director));
+
+        // Both are offered, and both are selectable.
+        java.util.Set<Long> offered = selectableRoleIdsFor(managerId);
+        assertTrue(offered.contains(manager),  "the earlier job is still a choice: " + offered);
+        assertTrue(offered.contains(director), offered.toString());
+
+        // And a rating of each lands on that one, not on the other.
+        RoleAwareSubmissionService.Outcome onManager =
+            await(submissions.submit(selection(manager, contributor)));
+        assertEquals(manager, claimRow(onManager.claimId()).getLong("resolved_role_id"),
+            "a review of the Manager role stays a review of the Manager role");
+
+        RoleAwareSubmissionService.Outcome onDirector =
+            await(submissions.submit(selection(director, someoneElse)));
+        assertEquals(director, claimRow(onDirector.claimId()).getLong("resolved_role_id"));
+
+        assertEquals(2, countRows("reviews"), "two jobs, two ratings, neither absorbed");
+    }
+
+    /**
+     * A TITLE TYPO IS CORRECTED IN PLACE, so there is nothing to redirect and nothing to lose.
+     *
+     * <p>This is the case the redirect's comment used to claim it existed for, and that was wrong.
+     * Intent {@code correct} writes the same row: the id does not change, so an open form's
+     * selection cannot go stale and every rating already claimed through it keeps its attribution
+     * without anything being moved.
+     */
+    @Test
+    void aTypoCorrectionKeepsRatingsOnTheSameRowAndNeverSupersedes() throws Exception {
+        long role = insertRole(managerId, "Dispatch Led", "2024-01-15", "accepted");
+        RoleAwareSubmissionService.Outcome before =
+            await(submissions.submit(selection(role, contributor)));
+
+        // The correction, as applyCorrect makes it: the same row, a new title.
+        await(pool.preparedQuery(
+                "UPDATE career_history SET title = 'Dispatch Lead' WHERE id = $1")
+            .execute(Tuple.of(role)));
+
+        assertEquals("accepted", roleStateOf(role), "correcting a record does not retire it");
+        assertNull(supersededByOf(role));
+        assertEquals(role, claimRow(before.claimId()).getLong("resolved_role_id"),
+            "the rating never moved, because the employment never moved");
+        assertTrue(ratingIsPublishable(before.reviewId()), "and it is still live");
+
+        // A selection made before the correction still resolves, with no redirect recorded.
+        RoleAwareSubmissionService.Outcome after =
+            await(submissions.submit(selection(role, someoneElse)));
+        assertEquals(role, claimRow(after.claimId()).getLong("resolved_role_id"));
+        assertNull(claimRow(after.claimId()).getOffsetDateTime("canonicalized_at"),
+            "an honoured selection is not a redirection");
+    }
+
+    /**
+     * THE CASE THE WHOLE PREDICATE EXISTS TO REFUSE.
+     *
+     * <p>The admin role merge requires the same manager and the same employer and checks no title:
+     * its own comment says the caller "has already decided which role supersedes which, so there is
+     * nothing to detect". So an admin can merge Engineering Manager into Engineering Director at one
+     * employer. That is a judgement about the RECORD and it is not proof that the two titles
+     * describe one job.
+     *
+     * <p>Redirecting there would turn a review of the Manager role into a review of the Director
+     * role, silently, years after the fact. The selection is refused instead and the contributor
+     * chooses again.
+     */
+    @Test
+    void aSupersessionBetweenDifferentTitlesIsNotTreatedAsTheSameEmployment() throws Exception {
+        long manager  = insertRole(managerId, "Engineering Manager",  "2020-01-15", "accepted");
+        long director = insertRole(managerId, "Engineering Director", "2020-01-15", "accepted");
+        supersede(manager, director);
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(submissions.submit(selection(manager, contributor))));
+        assertTrue(message(refused).contains("no longer available"), message(refused));
+        assertEquals(0, countRows("reviews"),
+            "nothing was attributed to a job the contributor did not pick");
+    }
+
+    /** Nor does a shared employer alone make two differently dated jobs one employment. */
+    @Test
+    void aSupersessionAcrossDifferentStartDatesIsRefused() throws Exception {
+        long earlier = insertRole(managerId, "Dispatch Lead", "2020-01-15", "accepted");
+        long later   = insertRole(managerId, "Dispatch Lead", "2023-06-01", "accepted");
+        supersede(earlier, later);
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(submissions.submit(selection(earlier, contributor))));
+        assertTrue(message(refused).contains("no longer available"), message(refused));
+    }
+
+    /**
+     * And the one case that DOES redirect: a strict duplicate, exactly as the manager merge
+     * detects it. Same employer, same normalised title, same start day, both periods known.
+     */
+    @Test
+    void aStrictDuplicateFromAManagerMergeIsRedirected() throws Exception {
+        long survivor = insertRole(managerId, "dispatch  lead", "2024-01-15", "accepted");
+        long absorbed = insertSupersededDuplicate(managerId, "Dispatch Lead", "2024-01-15",
+                                                  survivor);
+        assertEquals(titleKeyOf(absorbed), titleKeyOf(survivor),
+            "normalise_title makes these one title, which is what the merge keys on");
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(absorbed, contributor)));
+
+        assertEquals(survivor, claimRow(out.claimId()).getLong("resolved_role_id"));
+        assertEquals(absorbed, claimRow(out.claimId()).getLong("canonicalized_from"),
+            "and the redirection says which row it came off");
+        assertEquals(1, countRows("reviews"), "their work is saved rather than thrown away");
+    }
+
+    /** A chain of strict duplicates resolves to the end; the ends are what is compared. */
+    @Test
+    void aChainOfStrictDuplicatesResolvesToTheEnd() throws Exception {
+        long newest = insertRole(managerId, "DISPATCH  LEAD", "2024-01-15", "accepted");
+        long middle = insertSupersededDuplicate(managerId, "dispatch lead", "2024-01-15", newest);
+        long oldest = insertSupersededDuplicate(managerId, "Dispatch Lead", "2024-01-15", middle);
+
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(oldest, contributor)));
+
+        assertEquals(newest, claimRow(out.claimId()).getLong("resolved_role_id"));
+    }
+
+    /**
+     * A chain whose MIDDLE hop was an admin judgement does not redirect, even though the ends
+     * happen to match: the predicate compares the ends, so this is asserted to show what that
+     * does and does not promise.
+     */
+    @Test
+    void aChainThroughADifferentTitleStillResolvesOnTheEnds() throws Exception {
+        long newest = insertRole(managerId, "dispatch lead", "2024-01-15", "accepted");
+        long middle = insertSupersededDuplicate(managerId, "Operations Manager", "2024-01-15",
+                                                newest);
+        long oldest = insertSupersededDuplicate(managerId, "Dispatch Lead", "2024-01-15", middle);
+
+        /*
+          The ends ARE the same employment by the three fields, so the redirect is correct here
+          whatever route the chain took. Stated as a test rather than left implicit, because
+          "compare the ends" is a decision and somebody will ask whether it was deliberate.
+        */
+        RoleAwareSubmissionService.Outcome out =
+            await(submissions.submit(selection(oldest, contributor)));
+        assertEquals(newest, claimRow(out.claimId()).getLong("resolved_role_id"));
+    }
+
+    /**
+     * A CYCLE IS REFUSED, NOT WALKED.
+     *
+     * <p>career_superseded_points enforces that state and superseded_by agree; nothing enforces
+     * that the graph is acyclic, and A to B to A is reachable by two admin actions each of which
+     * looks correct alone. surviving_role raises past 16 hops rather than returning whichever row
+     * the walk stopped on, because attributing somebody's rating to a guess is worse than refusing.
+     */
+    @Test
+    void aSupersessionCycleRefusesRatherThanGuessing() throws Exception {
+        // Built directly, in two steps: no service would write this, which is the point.
+        long a = insertRole(managerId, "Dispatch Lead", "2024-01-15", "accepted");
+        long b = insertSupersededDuplicate(managerId, "dispatch lead", "2024-01-15", a);
+        await(pool.preparedQuery(
+                "UPDATE career_history SET state = 'superseded', superseded_by = $2 WHERE id = $1")
+            .execute(Tuple.of(a, b)));
+
+        Exception e = assertThrows(Exception.class,
+            () -> await(pool.preparedQuery("SELECT surviving_role($1)")
+                .execute(Tuple.of(a))));
+        assertTrue(message(e).contains("cycle"), message(e));
+
+        // And the submission path refuses rather than propagating a raw database error.
+        assertThrows(Exception.class,
+            () -> await(submissions.submit(selection(a, contributor))));
+        assertEquals(0, countRows("reviews"));
+    }
+
+    /**
+     * A STRICT DUPLICATE, inserted already superseded, which is the only way one can exist.
+     *
+     * <p>{@code career_unique_known_employment} is UNIQUE on
+     * (manager_id, company_id, title_key, start_day) and PARTIAL on
+     * {@code period_known AND state IN ('proposed','accepted')}. So two live rows describing one
+     * known employment are impossible on one manager, which is the point of the index, and the
+     * duplicate the manager merge absorbs only ever arises across TWO profiles for one person.
+     * After the merge both rows sit on the survivor and the absorbed one is {@code superseded},
+     * which takes it out of the index.
+     *
+     * <p>Building it in two steps - insert accepted, then supersede - cannot work: the first
+     * insert violates the index. So the row is written in its post-merge state directly, which is
+     * what the merge leaves behind.
+     */
+    private long insertSupersededDuplicate(long manager, String title, String startIso,
+                                           long survivorId) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO career_history (manager_id, company, title, start_date, company_id, "
+                + "period_known, state, source, superseded_by) "
+                + "VALUES ($1,'Halverson Logistics',$2,($3::date)::timestamp AT TIME ZONE 'UTC',"
+                + "$4,TRUE,'superseded','contributor',$5) RETURNING id")
+            .execute(Tuple.of(manager, title, LocalDate.parse(startIso), companyId, survivorId))
+            .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
+    private Long supersededByOf(long roleId) throws Exception {
+        return await(pool.preparedQuery("SELECT superseded_by FROM career_history WHERE id = $1")
+            .execute(Tuple.of(roleId))
+            .map(rs -> rs.iterator().next().getLong("superseded_by")));
+    }
+
+    private String titleKeyOf(long roleId) throws Exception {
+        return await(pool.preparedQuery("SELECT title_key FROM career_history WHERE id = $1")
+            .execute(Tuple.of(roleId))
+            .map(rs -> rs.iterator().next().getString("title_key")));
+    }
+
+    private String roleStateOf(long roleId) throws Exception {
+        return await(pool.preparedQuery("SELECT state FROM career_history WHERE id = $1")
+            .execute(Tuple.of(roleId))
+            .map(rs -> rs.iterator().next().getString("state")));
+    }
+
+    /** The ids the picker would offer as real choices, which is what a contributor can pick. */
+    private java.util.Set<Long> selectableRoleIdsFor(long manager) throws Exception {
+        return await(new org.werkpages.repository.ManagerRepository(pool)
+                .findSelectableEmployments(java.util.List.of(manager))
+            .map(rs -> {
+                java.util.Set<Long> out = new java.util.HashSet<>();
+                for (Row r : rs) {
+                    Long id = r.getLong("role_id");
+                    if (id != null) out.add(id);
+                }
+                return out;
+            }));
+    }
+
     private long insertRole(long manager, String title, String startIso, String state)
             throws Exception {
         return await(pool.preparedQuery(

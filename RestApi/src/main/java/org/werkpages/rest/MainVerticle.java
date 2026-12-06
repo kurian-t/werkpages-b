@@ -34,6 +34,12 @@ import org.werkpages.service.CompanyStatsRebuilder;
 import org.werkpages.service.AdminService;
 import org.werkpages.service.ModerationService;
 import org.werkpages.service.AnthropicClient;
+import org.werkpages.service.AiProcessingSetting;
+import org.werkpages.service.MeteredCall;
+import org.werkpages.service.CandidateResearchService;
+import org.werkpages.service.DiscoveryFlags;
+import org.werkpages.service.ManagerDiscoveryService;
+import org.werkpages.service.PublicationPolicy;
 import org.werkpages.rest.handlers.CompanyLogoUtils;
 import org.werkpages.service.DeduplicationJob;
 import org.werkpages.service.EncryptionService;
@@ -280,9 +286,31 @@ public class MainVerticle extends AbstractVerticle {
                           that has not opted in. Everything downstream treats that as "the AI
                           jobs are off", which is the behaviour it already had.
                         */
+                        /*
+                          THE "AI PROCESSING" SWITCH, read from platform_settings (V130).
+
+                          Wired into BOTH enforcement points from one object, so there is a single
+                          answer rather than two that can disagree: the client refuses a paused
+                          call because it is the only place a provider request is sent, and
+                          MeteredCall refuses before reserving budget so a paused platform does not
+                          churn the ledger. Cached, so no paid call costs a query to find out
+                          whether it is allowed, and a write updates the cache at once - which is
+                          what lets an operator pause without a restart.
+                        */
+                        final AiProcessingSetting aiProcessing = new AiProcessingSetting(Database.getPool());
+                        MeteredCall.useProcessingSwitch(aiProcessing::enabled);
+                        /*
+                          READ IT ONCE AT BOOT. Until an authoritative value is known the switch
+                          BLOCKS paid calls, which is correct but costs a short window on every
+                          start; priming closes it. Not fatal if it fails: the backend serves
+                          everything else and simply will not spend money on an assumption.
+                        */
+                        aiProcessing.prime();
+
                         final AnthropicClient anthropicClient =
                             (secrets.anthropicApiKey != null && !secrets.anthropicApiKey.isBlank())
                                 ? new AnthropicClient(vertx, secrets.anthropicApiKey)
+                                      .withProcessingSwitch(aiProcessing::enabled)
                                 : null;
 
                         /*
@@ -308,6 +336,100 @@ public class MainVerticle extends AbstractVerticle {
                                 + ManagerAutoReviewService.configuredMode());
                         }
 
+                        /*
+                          THE MANAGER-DISCOVERY PIPELINE, and it is ON unless a flag says otherwise.
+
+                          Every switch in DiscoveryFlags reads !"false".equals(getenv), so a
+                          deployment that sets nothing gets the whole pipeline. OFF exists to roll
+                          back, not to opt in. The one setting that is NOT on by default is the
+                          publication policy, which defaults to source_backed: C+ publishes a named
+                          stranger's employment on one anonymous visitor's say-so with no human
+                          review, and whether that is acceptable is a product and legal question no
+                          default can answer. The engine evaluates C+ in shadow from the first boot
+                          and records what it would have done, which costs nothing.
+
+                          IT RUNS IN WERKPAGES ONLY. One scheduler against the shared database, as
+                          with every other scheduled job. RateMyManagers gets the on-write
+                          observation hook and no timer.
+                        */
+                        final org.werkpages.repository.SearchObservationRepository observationRepo =
+                            new org.werkpages.repository.SearchObservationRepository(Database.getClient());
+                        final org.werkpages.repository.ManagerCandidateRepository candidateRepo =
+                            new org.werkpages.repository.ManagerCandidateRepository(Database.getClient());
+                        final org.werkpages.repository.CandidateEvidenceRepository evidenceRepo =
+                            new org.werkpages.repository.CandidateEvidenceRepository(Database.getClient());
+                        final org.werkpages.repository.CandidateDecisionRepository candidateDecisionRepo =
+                            new org.werkpages.repository.CandidateDecisionRepository(Database.getClient());
+                        final org.werkpages.repository.IdentitySuppressionRepository suppressionRepo =
+                            new org.werkpages.repository.IdentitySuppressionRepository(Database.getClient());
+                        final org.werkpages.repository.AiBudgetRepository aiBudgetRepo =
+                            new org.werkpages.repository.AiBudgetRepository(Database.getClient());
+                        /*
+                          Research needs the API client. With no key the pipeline still runs: the
+                          five free stages do all the clustering, the deterministic resolution still
+                          resolves, and the engine still decides - it simply never has corroboration
+                          to read, so under the default source-backed policy it escalates instead of
+                          publishing. That is a working system with a full queue, not a broken one.
+                        */
+                        /*
+                          THE PASSAGE VERIFIER NEEDS NO API KEY, and is constructed whether or not
+                          one is configured. It is the thing that turns a search result into
+                          evidence - it fetches the page and takes the passage out of it - so it
+                          belongs to the evidence rules rather than to the model, and an operator
+                          with no key still gets the half of the pipeline that reads sources.
+                        */
+                        final org.werkpages.service.SourcePassageVerifier passageVerifier =
+                            new org.werkpages.service.SourcePassageVerifier(vertx);
+                        final CandidateResearchService researchService = anthropicClient == null
+                            ? null
+                            : new CandidateResearchService(anthropicClient, evidenceRepo,
+                                                           aiBudgetRepo, passageVerifier);
+                        final org.werkpages.service.CandidateIdentityResolver identityResolver =
+                            anthropicClient == null
+                            ? null
+                            : new org.werkpages.service.CandidateIdentityResolver(
+                                Database.getPool(), anthropicClient, candidateRepo, aiBudgetRepo);
+                        final ManagerDiscoveryService discoveryService = new ManagerDiscoveryService(
+                            Database.getPool(), observationRepo, candidateRepo, evidenceRepo,
+                            candidateDecisionRepo, suppressionRepo, aiBudgetRepo, managerRepo,
+                            adminService, researchService);
+                        discoveryService.withAutoReview(autoReviewService);
+                        discoveryService.withIdentityResolver(identityResolver);
+                        discoveryService.withPassageVerifier(passageVerifier);
+                        managerService.withDiscovery(discoveryService);
+                        if (DiscoveryFlags.observationCollectionEnabled()) {
+                            System.out.println("\u2713 manager discovery ready, policy "
+                                + PublicationPolicy.active().wireName()
+                                + (PublicationPolicy.evaluateCPlusInShadow()
+                                    ? " (c_plus evaluated in shadow)" : "")
+                                + ", research "
+                                + (researchService == null ? "unavailable (no API key)"
+                                   : DiscoveryFlags.researchEnabled() ? "on" : "off")
+                                + ", identity resolution "
+                                + (identityResolver == null ? "unavailable (no API key)"
+                                   : DiscoveryFlags.identityResolutionEnabled() ? "on" : "off")
+                                + ", source fetch "
+                                + (DiscoveryFlags.sourceFetchEnabled() ? "on" : "off"));
+                        }
+                        /*
+                          THE PURCHASED VERDICTS, IMPORTED ONCE AT BOOT, as evidence and never as
+                          decisions. Roughly 950 of the 1,098 verdicts bought on 2026-12-02 were
+                          absences, and reusing them is the difference between starting with a cold
+                          cache and a warm one. They decay from when they were learned, not from
+                          when they were imported.
+                        */
+                        if (researchService != null && DiscoveryFlags.researchEnabled()) {
+                            researchService.importPurchasedVerdicts()
+                                .onSuccess(imported -> {
+                                    if (imported > 0) {
+                                        System.out.println("\u2713 imported " + imported
+                                            + " purchased verdicts as evidence");
+                                    }
+                                })
+                                .onFailure(err -> System.err.println(
+                                    "purchased-verdict import skipped: " + err.getMessage()));
+                        }
+
                         MaintenanceSweep maintenanceSweep = new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
                                              proofChallengeRepo, confidenceRepo,
                                              new BrandfetchClient(vertx, brandfetchClientId))
@@ -324,7 +446,11 @@ public class MainVerticle extends AbstractVerticle {
                             .withContributionDrafts(new org.werkpages.repository.ContributionDraftRepository(Database.getPool()))
                             // The catch-up pass over managers nothing has judged yet. A no-op
                             // when the flag is off, which is the default.
-                            .withAutoReview(autoReviewService);
+                            .withAutoReview(autoReviewService)
+                            // Observation retention, candidate expiry, reservation recovery and the
+                            // dual-write drift check, all on the existing daily schedule. A second
+                            // timer would be a second thing to forget.
+                            .withDiscovery(discoveryService);
                         /*
                           TWO TIMERS, deliberately. The daily one is housekeeping over expiries
                           and retention; the five-minute one is the manager review queue, which
@@ -334,6 +460,12 @@ public class MainVerticle extends AbstractVerticle {
                         */
                         maintenanceSweep.schedule(vertx);
                         maintenanceSweep.scheduleAutoReview(vertx);
+                        /*
+                          A THIRD TIMER, for the discovery pipeline, and separate for the same
+                          reason the auto-review one is: it is work people wait on, and it must not
+                          move only when somebody redeploys.
+                        */
+                        maintenanceSweep.scheduleDiscovery(vertx);
 
                         // ── company_stats_live reconciliation (safety net — primary updates go
                         //    through updateCompanyStatsForManager/Company on each mutation) ──────
@@ -462,10 +594,12 @@ public class MainVerticle extends AbstractVerticle {
                         }
 
                         // ── Handlers ──────────────────────────────────────────────────────────
-                        ManagersHandler      managersHandler      = new ManagersHandler(managerService, vertx, jwtAuth);
+                        ManagersHandler      managersHandler      = new ManagersHandler(managerService, vertx, jwtAuth)
+                                                                    .withDiscovery(discoveryService);
                         ReportsHandler       reportsHandler       = new ReportsHandler(reportService);
                         AdminHandler         adminHandler         = new AdminHandler(adminService, deduplicationJob, industryJob, roleService)
-                                                                    .withCompanyStats(companyStatsRebuilder);
+                                                                    .withCompanyStats(companyStatsRebuilder)
+                                                                    .withDiscovery(discoveryService);
                         NotificationsHandler notificationsHandler = new NotificationsHandler(notifService);
                         ResumesHandler       resumesHandler       = new ResumesHandler(resumeService);
                         IndustriesHandler    industriesHandler    = new IndustriesHandler(industryService);
@@ -560,6 +694,20 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminResolveProofChallenge",   proofChallengesHandler::handleAdminResolve);
                         routerFactory.addHandlerByOperationId("adminListHighProfileFigures",  proofChallengesHandler::handleListFigures);
                         routerFactory.addHandlerByOperationId("adminGhostCreationStatus", adminHandler::handleGhostCreationStatus);
+                        // ── the manager-discovery admin surface ──────────────
+                        routerFactory.addHandlerByOperationId("recordSearchObservation", managersHandler::handleObserve);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryQueue", adminHandler::handleDiscoveryQueue);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryCandidate", adminHandler::handleDiscoveryCandidate);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryMetrics", adminHandler::handleDiscoveryMetrics);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryLockCandidate", adminHandler::handleDiscoveryLock);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryUnlockCandidate", adminHandler::handleDiscoveryUnlock);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryPublishCandidate", adminHandler::handleDiscoveryPublish);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryDismissCandidate", adminHandler::handleDiscoveryDismiss);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryAssociateCandidate", adminHandler::handleDiscoveryAssociate);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryCombineCandidate", adminHandler::handleDiscoveryCombine);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryUncombineCandidate", adminHandler::handleDiscoveryUncombine);
+                        routerFactory.addHandlerByOperationId("adminDiscoverySplitCandidate", adminHandler::handleDiscoverySplit);
+                        routerFactory.addHandlerByOperationId("adminDiscoverySuppressIdentity", adminHandler::handleDiscoverySuppress);
                         routerFactory.addHandlerByOperationId("adminListUnlistedTitles",  adminHandler::handleListUnlistedTitles);
                         routerFactory.addHandlerByOperationId("adminPromoteTitle",        adminHandler::handlePromoteTitle);
                         routerFactory.addHandlerByOperationId("adminAddHighProfileFigure",    proofChallengesHandler::handleAddFigure);
@@ -598,6 +746,8 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminModerationDetermineStatus",     moderationHandler::handleDetermineEmploymentStatus);
                         routerFactory.addHandlerByOperationId("adminModerationLinkClaim",           moderationHandler::handleLinkClaim);
                         routerFactory.addHandlerByOperationId("adminModerationMergeRoles",          moderationHandler::handleMergeRoles);
+                        routerFactory.addHandlerByOperationId("adminGetAiProcessing",               moderationHandler::handleGetAiProcessing);
+                        routerFactory.addHandlerByOperationId("adminSetAiProcessing",               moderationHandler::handleSetAiProcessing);
                         routerFactory.addHandlerByOperationId("adminModerationHeldRatings",         moderationHandler::handleHeldRatings);
                         routerFactory.addHandlerByOperationId("adminModerationPublishHeldRating",   moderationHandler::handlePublishHeldRating);
                         routerFactory.addHandlerByOperationId("approveManagerEdit",       adminHandler::handleApproveEdit);

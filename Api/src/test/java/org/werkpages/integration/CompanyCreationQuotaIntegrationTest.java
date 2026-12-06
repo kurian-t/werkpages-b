@@ -394,6 +394,123 @@ class CompanyCreationQuotaIntegrationTest {
         return sb.toString();
     }
 
+
+    // ── editing episodes: every capture keeps its own row ─────────────────────
+
+    /**
+     * SIX KEYSTROKES, SIX ROWS, AND NOTHING THROWN AWAY.
+     *
+     * <p>This is the production case, verbatim. The queue held these six rows on 2026-12-02, all
+     * with the same employer and title, each judged separately by the model as though it were a
+     * different human being:
+     *
+     * <pre>
+     *   Alan Ziemianin | hob nob | Food and Beverage Manager
+     *   Alan Ziemianin | hob nob | Food and Beverage Manager
+     *   Alan Ziemainin | hob nob | Food and Beverage Manager
+     *   Alan Zeimainin | hob nob | Food and Beverage Manager
+     *   Alan Zaimiani  | hob nob | Food and Beverage Manager
+     *   Alan Zaimiani  |         | Food and Beverage Manager
+     * </pre>
+     *
+     * <p>One person typing and correcting a Polish surname. The capture fires on a pause in
+     * typing, and its dedupe key is {@code firstName|lastName|title|companyName}, so it only
+     * recognises a repeat when EVERY field matches - and a name being corrected differs on every
+     * pause. Seventy-six of the ninety-five held rows in the queue were artifacts of this kind.
+     *
+     * <p><b>This test asserts that the rows are KEPT, which is the opposite of what an earlier
+     * version of it asserted.</b> Collapsing the episode onto one row carrying the last state was
+     * written, and removed on 2026-12-02, because it cannot tell a corrected spelling from a
+     * second person: "Tina John" becoming "Sarah John" is the same six keystrokes as a typo being
+     * fixed, and overwriting the row destroys the only evidence of which it was. The cost of
+     * keeping them is rows in a queue; the cost of collapsing them is a real search deleted, and
+     * that is the one thing these paths exist to prevent.
+     *
+     * <p>So the fix for the queue is NOT here. It is the resolver, which groups an episode back
+     * together from employer, title and arrival time and proposes one survivor, with the rows
+     * still on disk to be checked against. What this path must guarantee is only that it records
+     * what happened.
+     *
+     * <p>Exactly one row carries the token, because {@code managers_capture_token} is a unique
+     * partial index and {@code capture_attempts.manager_id} is one column: an attempt adopts one
+     * row, and the rest are ordinary pending captures.
+     */
+    @Test
+    void everyCaptureInAnEpisodeKeepsItsOwnRow() throws Exception {
+        String episode = java.util.UUID.randomUUID().toString();
+        java.util.List<String> typedInTurn = java.util.List.of(
+            "Alan Ziemianin", "Alan Ziemainin", "Alan Zeimainin", "Alan Zaimiani");
+
+        for (String typed : typedInTurn) {
+            await(service.captureAnonymousSearch(
+                capture(typed, "hob nob").put("captureToken", episode), null, submissionFrom(IP)));
+        }
+
+        assertEquals(4L, countCapturedManagers(),
+            "every capture keeps its own row: collapsing them would delete a search that happened");
+
+        java.util.List<String> stored = new java.util.ArrayList<>();
+        for (Row r : await(pool.preparedQuery(
+                "SELECT name FROM managers WHERE approval_status = 'pending_approval' "
+              + "AND submitted_by IS NULL ORDER BY created_at, id").execute())) {
+            stored.add(r.getString("name"));
+        }
+        assertEquals(typedInTurn, stored, "each state the person typed is still readable");
+
+        long tokened = await(pool.preparedQuery(
+                "SELECT count(*) AS n FROM managers WHERE capture_token = $1")
+            .execute(Tuple.of(java.util.UUID.fromString(episode)))
+            .map(rs -> rs.iterator().next().getLong("n")));
+        assertEquals(1L, tokened,
+            "one attempt adopts one row; the others are ordinary pending captures");
+    }
+
+    /**
+     * AND A LATER, SEPARATE SEARCH IS ITS OWN ROW.
+     *
+     * <p>The counterpart to the test above, and the reason the token is scoped to an episode rather
+     * than to the tab. Somebody really does look up two different managers, and collapsing those
+     * into one row would silently throw the second away - which is the one thing these paths exist
+     * to prevent. A new token means a new row, with no attempt to guess whether the two names are
+     * related.
+     */
+    @Test
+    void aDifferentEpisodeIsADifferentRow() throws Exception {
+        await(service.captureAnonymousSearch(
+            capture("Alan Zaimiani", "hob nob").put("captureToken", java.util.UUID.randomUUID().toString()),
+            null, submissionFrom(IP)));
+        await(service.captureAnonymousSearch(
+            capture("Tiffany Sheridan", "cann").put("captureToken", java.util.UUID.randomUUID().toString()),
+            null, submissionFrom(IP)));
+
+        assertEquals(2L, countCapturedManagers(), "two people, two rows");
+    }
+
+    /**
+     * NO TOKEN IS THE OLD BEHAVIOUR, EXACTLY.
+     *
+     * <p>The field is optional and must stay optional: an older client, a curl, or anything that
+     * does not send one still gets a plain insert. This endpoint's contract is to be invisible and
+     * never to refuse, so a missing token cannot become a reason to behave differently at all.
+     * Without one the only thing lost is the record of which episode the row came from, and the
+     * resolver does not depend on that.
+     */
+    @Test
+    void capturesWithoutATokenStillWriteTheirOwnRows() throws Exception {
+        await(service.captureAnonymousSearch(capture("Alan Ziemianin", "hob nob"), null, submissionFrom(IP)));
+        await(service.captureAnonymousSearch(capture("Alan Zaimiani",  "hob nob"), null, submissionFrom(IP)));
+
+        assertEquals(2L, countCapturedManagers(), "a missing token changes nothing here");
+    }
+
+    /** Pending managers with no submitter: what the capture path writes. */
+    private long countCapturedManagers() throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT count(*) AS n FROM managers "
+              + "WHERE approval_status = 'pending_approval' AND submitted_by IS NULL")
+            .execute().map(rs -> rs.iterator().next().getLong("n")));
+    }
+
     private static JsonObject capture(String name, String company) {
         return new JsonObject().put("name", name).put("company", company).put("title", "Manager");
     }

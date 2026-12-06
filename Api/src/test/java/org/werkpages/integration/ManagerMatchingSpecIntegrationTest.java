@@ -980,20 +980,43 @@ class ManagerMatchingSpecIntegrationTest {
         JsonObject c = candidates.getJsonObject(0);
         assertEquals(aaron, (long) c.getLong("id"));
 
-        // BOTH employments, so the contributor can pick the one they actually worked under. The
-        // company page listed him at Warrington the whole time while no matching query did; this
-        // is the response that finally shows a contributor what the platform already knew.
+        /*
+          BOTH CAREER EMPLOYMENTS, so the contributor can pick the one they actually worked under.
+          The company page listed him at Warrington the whole time while no matching query did;
+          this is the response that finally shows a contributor what the platform already knew.
+
+          PLUS THE JOB HE HOLDS NOW, which has no career_history row and is returned with a null
+          roleId. This test asserted `assertEquals(2, employments.size())` and every entry having
+          an id, and both stopped being the contract when the UNION ALL branch was added to
+          findSelectableEmployments: the live ghost at QuadReal is an employment the platform
+          knows about and the contributor may well be rating, and hiding it would make the person
+          look as though they had never worked there. It is offered unselectable, because there is
+          no career row for a claim to resolve to - choosing it is the add-the-job path.
+
+          So the split is asserted rather than the total: two selectable records with ids, one
+          unselectable assertion without one.
+        */
         JsonArray employments = c.getJsonArray("employments");
-        assertEquals(2, employments.size());
-        java.util.Set<String> titles = new java.util.HashSet<>();
+        java.util.Set<String> selectableTitles = new java.util.HashSet<>();
+        java.util.Set<String> withoutARecord = new java.util.HashSet<>();
         for (int i = 0; i < employments.size(); i++) {
             JsonObject e = employments.getJsonObject(i);
-            titles.add(e.getString("title"));
-            assertNotNull(e.getLong("roleId"), "a career record is selectable, so it has an id");
-            assertTrue(e.getBoolean("selectable"));
+            if (e.getLong("roleId") == null) {
+                assertTrue(e.getBoolean("isCurrentRoleWithoutRecord"),
+                    "a null roleId is the manager record's own employment");
+                assertFalse(e.getBoolean("selectable"),
+                    "nothing for a claim to resolve to, so it must not be sent as a selection");
+                withoutARecord.add(e.getString("title"));
+                continue;
+            }
+            assertTrue(e.getBoolean("selectable"), "a career record is a real choice");
+            selectableTitles.add(e.getString("title"));
         }
         assertEquals(java.util.Set.of("Controller, Property Accounting", "Divisional Controller"),
-                     titles);
+                     selectableTitles,
+                     "both career records at Warrington, which is what this test is about");
+        assertEquals(1, withoutARecord.size(),
+                     "and the job he holds now, which has no career row: " + withoutARecord);
 
         // AND NOTHING WAS CREATED. Not a manager, not a company, not a claim, not a review.
         assertEquals(managersBefore, countRows("managers"));

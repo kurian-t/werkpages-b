@@ -153,3 +153,11 @@ V119__canonicalize_stored_job_titles.sql  -1454920177
 V120__house_job_title_on_write.sql  1210761225
 V121__manager_auto_review.sql  -1247721720
 V122__unknown_search_quota.sql  -2037052539
+V123__search_observations_and_identity_suppression.sql  114510820
+V124__manager_candidates.sql  342183085
+V125__candidate_evidence_decisions_and_ai_budget.sql  -173014050
+V126__evidence_requires_a_retrieved_passage.sql  562204033
+V127__superseded_roles_accept_new_ratings.sql  -871502956
+V128__researched_employment_is_not_history_yet.sql  819699301
+V129__employment_date_precision.sql  -177285164
+V130__ai_processing_toggle.sql  -1260597026

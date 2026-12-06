@@ -7,6 +7,8 @@ import io.vertx.core.json.JsonObject;
 import org.werkpages.service.RoleClaimService;
 import io.vertx.ext.auth.jwt.JWTAuth;
 import io.vertx.ext.web.RoutingContext;
+import org.werkpages.service.DiscoveryTypes;
+import org.werkpages.service.ManagerDiscoveryService;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
@@ -1326,6 +1328,88 @@ public class ManagersHandler {
      * string - which would break the first time somebody reworded the exception.
      */
     private static final String S4_RETIRED_PATH = "S4010";
+
+    // ── POST /api/managers/observe ───────────────────────────────────────────
+
+    /**
+     * Records one search observation, and never refuses.
+     *
+     * <p>Section 10 of the search-flow document: a visitor only knows they are searching, so no
+     * challenge or error may appear on this path. So this answers 202 for everything that reaches
+     * it - a body it cannot use, a missing field, a database that is down. A failed observation
+     * costs one row of learning; a failed search costs the visitor their search, and they cannot
+     * tell that apart from the site being broken.
+     *
+     * <p>One exception, and it is above this method rather than in it: the OpenAPI router validates
+     * {@code kind} against its enum and answers 400 before the handler runs. That is deliberate -
+     * the kind set is closed and the router enforcing it is better than this method quietly
+     * swallowing a typo in a new caller. No visitor sees it either way: the client's union type
+     * cannot produce an invalid kind, and the request is fire-and-forget with an empty catch.
+     *
+     * <p>Anonymous by design. Requiring a session here would mean the pipeline learned only from
+     * people who had already joined, which is the opposite of what it is for.
+     */
+    public void handleObserve(RoutingContext ctx) {
+        if (discovery == null) { accepted(ctx, false); return; }
+        JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+        if (body == null) { accepted(ctx, false); return; }
+
+        DiscoveryTypes.ObservationKind kind =
+            DiscoveryTypes.ObservationKind.fromWireName(body.getString("kind"));
+        if (kind == null) { accepted(ctx, false); return; }
+
+        JsonObject payload = new JsonObject()
+            .put("name",    trimmedOrNull(body.getString("name")))
+            .put("company", trimmedOrNull(body.getString("company")))
+            .put("title",   trimmedOrNull(body.getString("title")))
+            .put("country", trimmedOrNull(body.getString("country")))
+            .put("state",   trimmedOrNull(body.getString("state")));
+
+        /*
+          A SELECTION MUST NAME WHAT WAS SELECTED, or it is not a selection: the database
+          constraint refuses it and the write would be wasted. Checked here so the caller gets the
+          same 202 either way rather than a surprise.
+        */
+        Long selected = body.getLong("selectedManagerId");
+        if (kind == DiscoveryTypes.ObservationKind.MANAGER_SELECTED && selected == null) {
+            accepted(ctx, false);
+            return;
+        }
+
+        discovery.observe(uuidOrNull(body.getString("captureToken")),
+                          uuidOrNull(body.getString("searchAttemptId")),
+                          null, kind, payload, body.getLong("companyId"), null, selected)
+            .onComplete(ignored -> accepted(ctx, true));
+    }
+
+    private static void accepted(RoutingContext ctx, boolean recorded) {
+        ctx.response().setStatusCode(202).putHeader("Content-Type", "application/json")
+            .end(new JsonObject().put("recorded", recorded).encode());
+    }
+
+    private static String trimmedOrNull(String raw) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        return t.isEmpty() ? null : t;
+    }
+
+    /** Null for anything unparseable: this path records less rather than refusing. */
+    private static java.util.UUID uuidOrNull(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return java.util.UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException notAUuid) {
+            return null;
+        }
+    }
+
+    /** Wired after construction, like the other optional services. */
+    public ManagersHandler withDiscovery(ManagerDiscoveryService discovery) {
+        this.discovery = discovery;
+        return this;
+    }
+
+    private ManagerDiscoveryService discovery;
 
     static void handleError(RoutingContext ctx, Throwable err) {
         /*

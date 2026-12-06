@@ -13,6 +13,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -852,6 +853,113 @@ class ModerationIntegrationTest {
         // The rating survives and stays attributable.
         assertEquals(1, countRows("reviews"));
         assertEquals("redirected", latestClaimEvent(claim).getString("event"));
+    }
+
+    /**
+     * A MERGE REFUSAL HAS TO REACH THE ADMIN, OR THE GUARD BEHIND IT IS WASTED.
+     *
+     * <p>{@code ManagerMergeService.mergeRoles} refuses with an {@link IllegalStateException} in
+     * two cases: the roles are at different employers, and the roles are different jobs. This
+     * method mapped only {@link IllegalArgumentException}, so both came back unmapped. As
+     * {@code serviceExceptionIn}'s own note says, the handler maps {@code ServiceException} and
+     * nothing else, so an unmapped failure is a generic 500 with no usable text.
+     *
+     * <p>That is the same defect as the admin page reading only {@code data.error}: a server that
+     * knows exactly what is wrong, and an operator told only that it did not work. Here it is
+     * worse than cosmetic, because the message is the entire remedy. It names the order of
+     * operations that fixes the problem, correct the title or the dates first and then merge, and
+     * an admin who cannot see it has no way to work out that the merge is recoverable at all.
+     *
+     * <p>{@code AdminService.mergeRecordedRoles} already maps both exception types to a conflict
+     * for exactly this reason, and its comment says so: <em>"a refusal states its own reason, and
+     * an admin told 'these roles are at different employers' can act on it. A 500 cannot be acted
+     * on at all."</em> The two callers of one service disagreed, and this is the one that was
+     * wrong.
+     *
+     * <p>409 rather than 400: the request is well formed and the data is what conflicts with it.
+     */
+    @Test
+    void aRoleMergeRefusalReachesTheAdminAsAUsableConflict() throws Exception {
+        long keep = insertRole(managerId, "Depot Director",   "2023-03-01", "accepted");
+        long gone = insertRole(managerId, "Depot Supervisor", "2020-01-01", "accepted");
+
+        ServiceException e =
+            refused(() -> await(moderation.mergeRoles(adminAuth0, managerId, keep, gone)));
+
+        assertEquals(409, e.getStatusCode(), e.getMessage());
+        assertTrue(String.valueOf(e.getMessage()).contains("different jobs"),
+            "the reason has to survive the trip, because it names the remedy. Got: "
+          + e.getMessage());
+        assertEquals("accepted", roleRow(gone).getString("state"), "and nothing was merged");
+    }
+
+    /**
+     * THE "AI PROCESSING" SWITCH IS ADMIN ONLY, ON BOTH VERBS.
+     *
+     * <p>Reading it too, not just writing it. This is the setting that decides whether the platform
+     * spends money, so who is allowed to ask is the same question as who is allowed to change it.
+     *
+     * <p>Checked at the service, not in the UI. The toggle on the admin page disables itself for an
+     * account that cannot use it, and a disabled control is a courtesy: the refusal that matters is
+     * this one.
+     */
+    @Test
+    @DisplayName("a non-admin can neither read nor change the AI processing switch")
+    void aiProcessingIsAdminOnly() throws Exception {
+        seedSettingsRow();
+        assertForbidden(() -> await(moderation.aiProcessing(ordinaryAuth0)));
+        assertForbidden(() -> await(moderation.setAiProcessing(ordinaryAuth0, false)));
+        assertStatus(401, () -> await(moderation.aiProcessing(null)));
+        assertStatus(401, () -> await(moderation.setAiProcessing(null, false)));
+
+        // AND THE SETTING DID NOT MOVE. A refusal that still wrote would be the worst outcome.
+        assertTrue(await(moderation.aiProcessing(adminAuth0)).getBoolean("enabled"),
+            "still on, because nobody who was allowed to change it did");
+    }
+
+    /**
+     * An admin turning it off and on again, with the change recorded.
+     *
+     * <p>"Who changed it and when" is the half of the requirement that makes a paused platform
+     * accountable: a switch nobody can attribute is a switch that gets left off.
+     */
+    @Test
+    @DisplayName("an admin can switch AI processing off and on, and the change is recorded")
+    void anAdminCanSwitchAiProcessingAndItIsRecorded() throws Exception {
+        seedSettingsRow();
+        assertTrue(await(moderation.aiProcessing(adminAuth0)).getBoolean("enabled"),
+            "on by default, so no existing install changes behaviour");
+
+        JsonObject off = await(moderation.setAiProcessing(adminAuth0, false));
+        assertFalse(off.getBoolean("enabled"));
+        assertNotNull(off.getString("changedAt"), "when");
+        assertNotNull(off.getString("changedBy"), "and who");
+
+        // PERSISTED, not merely cached: read back through a fresh query.
+        assertFalse(await(moderation.aiProcessing(adminAuth0)).getBoolean("enabled"),
+            "the row holds it, so it survives a restart");
+
+        JsonObject on = await(moderation.setAiProcessing(adminAuth0, true));
+        assertTrue(on.getBoolean("enabled"));
+        assertNotNull(on.getString("changedAt"),
+            "the moment is recorded in BOTH directions, so 'last changed' is answerable");
+    }
+
+    /**
+     * Puts back the single {@code platform_settings} row that this class's own cleanup removes.
+     *
+     * <p>V105 seeds that row in every real environment, but {@code cleanDb} here does
+     * {@code TRUNCATE ... users CASCADE} and the settings table has a foreign key to {@code users},
+     * so it is collateral damage. Without the row the switch reports UNAVAILABLE and blocks paid
+     * calls, which is the correct new behaviour and not the state these two tests are about:
+     * {@code AiProcessingSettingIntegrationTest} covers the unavailable case on purpose.
+     */
+    private void seedSettingsRow() throws Exception {
+        await(pool.query("""
+                INSERT INTO platform_settings (only_row, ai_processing_enabled)
+                VALUES (TRUE, TRUE)
+                ON CONFLICT (only_row) DO UPDATE SET ai_processing_enabled = TRUE
+                """).execute());
     }
 
     @Test

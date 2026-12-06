@@ -139,11 +139,11 @@ class SelectableEmploymentsIntegrationTest {
     }
 
     @Test
-    @DisplayName("rejected and superseded employments are not offered at all")
+    @DisplayName("rejected and superseded employments are not offered as career records")
     void withdrawnEmploymentsAreNotOffered() throws Exception {
         long id = seedManager("Dana Whitfield", "Avgtest Co", "Manager", "ghost");
         long keep = insertCareer(id, "Avgtest Co", "Director of Operations", "accepted", "contributor");
-        insertCareer(id, "Avgtest Co", "Rejected Title", "rejected", "contributor");
+        long refused = insertCareer(id, "Avgtest Co", "Rejected Title", "rejected", "contributor");
         long gone = insertCareer(id, "Avgtest Co", "Absorbed Title", "accepted", "contributor");
         // career_superseded_points: state = 'superseded' exactly when superseded_by is set.
         await(pool.preparedQuery(
@@ -153,13 +153,54 @@ class SelectableEmploymentsIntegrationTest {
         JsonArray out = employments(id);
 
         /*
-          A rejected record is one a moderator refused and a superseded one was absorbed into
-          another by a merge. Offering either would invite somebody to file an opinion against an
-          employment the product has already decided is not a thing, and rateable is generated as
-          (state = 'accepted') precisely to say so.
+          WHAT THIS TEST ASSERTS, AND WHAT IT USED TO.
+
+          It read `assertEquals(1, out.size())`, and that stopped being the contract when the
+          UNION ALL branch was added to findSelectableEmployments: the manager's own current role
+          has no career_history row - createAutoApproved, createSearchPending and
+          createCapturedDraft write none - and is returned with a null roleId so the client can
+          route the choice into the add-the-job path. Dana is a ghost at "Avgtest Co" as
+          "Manager", which no career row matches, so there are TWO entries here and always should
+          have been. Two other tests in this file assert that branch directly.
+
+          Counting rows was never what this test was for. It is about which CAREER RECORDS may be
+          offered, so that is what it now asserts, by id:
+
+            * the rejected row is absent - offering an employment a moderator refused is the
+              reuse that quietly undid a rejection;
+            * the superseded row is absent - it is the SAME EMPLOYMENT as `keep`, and offering
+              both would show one job twice, which is the duplicate a merge-driven supersession
+              had just removed;
+            * the surviving row is present and selectable;
+            * the manager-record row is present, with a null roleId and not selectable.
+
+          Absent from the PICKER is not unrateable. A selection naming the superseded row is
+          redirected to surviving_role() rather than refused - see
+          supersededSelectionIsRedirectedToItsSurvivor in RoleClaimIntegrationTest and V127.
         */
-        assertEquals(1, out.size(), "only the surviving accepted employment may be offered");
-        assertEquals(keep, out.getJsonObject(0).getLong("roleId"));
+        java.util.Set<Long> offeredRoleIds = new java.util.HashSet<>();
+        int withoutARecord = 0;
+        for (int i = 0; i < out.size(); i++) {
+            JsonObject e = out.getJsonObject(i);
+            Long roleId = e.getLong("roleId");
+            if (roleId == null) {
+                withoutARecord++;
+                assertTrue(e.getBoolean("isCurrentRoleWithoutRecord"),
+                    "a null roleId is the manager record's own employment");
+                assertFalse(e.getBoolean("selectable"),
+                    "there is nothing for a claim to resolve to, so it is not a selection");
+            } else {
+                offeredRoleIds.add(roleId);
+            }
+        }
+
+        assertEquals(java.util.Set.of(keep), offeredRoleIds,
+            "only the surviving accepted employment may be offered as a career record");
+        assertFalse(offeredRoleIds.contains(refused), "a moderator refused this one");
+        assertFalse(offeredRoleIds.contains(gone), "this is the same job as the survivor");
+        assertEquals(1, withoutARecord,
+            "the manager's own current role at Avgtest Co has no career row, so it is offered "
+          + "unselectable rather than hidden");
     }
 
     // ── the forward hook ─────────────────────────────────────────────────────

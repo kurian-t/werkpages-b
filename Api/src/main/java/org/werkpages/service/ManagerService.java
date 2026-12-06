@@ -7428,7 +7428,75 @@ public class ManagerService {
           telling us anything about where real people are searching from, and the point of
           returning here is to stop doing work for it.
         */
-        return managerRepo.countRecentUnknownSearches(null, submission.clientIp()).compose(searchesUsed -> {
+        /*
+          THE EDITING EPISODE, when the client sends a token.
+
+          The capture fires on a pause in typing and dedupes on
+          firstName|lastName|title|companyName, so it only recognises a repeat when EVERY field
+          matches. Somebody moving on to a second person edits the first name first - "Tina John"
+          becomes "Sarah John" - which is a different key, so a second row. Production shows it
+          plainly: "Samer Jeha, Salesman, no company" then "Samer Jeha, Driver / Operator at City
+          of Calgary" FOUR SECONDS later; "Jon Bouchard at Lasermaxx", "at Mazz", "Jon Bouch" over
+          four minutes. One person, one intention, three rows in the queue and a model call spent
+          on each.
+
+          The token records which editing episode a row came from. IT DELIBERATELY DOES NOT
+          REWRITE THE EARLIER ROW - that was written and then removed on 2026-12-02, because
+          rewriting is lossy and the thing it loses is a real search. "Tina John" is not
+          necessarily a typo on the way to "Sarah John": it is just as often somebody who looked
+          up Tina John and then looked up somebody else. Once the row is overwritten there is no
+          way left to tell those two cases apart, and only the resolver, with the whole episode in
+          front of it, can. So every capture keeps its own row and the queue keeps the evidence.
+
+          ONLY THE FIRST ROW OF AN EPISODE CARRIES THE TOKEN, because managers_capture_token is a
+          UNIQUE partial index and capture_attempts.manager_id is a single column: one attempt
+          adopts one row. Later captures in the same episode take the plain insert. Grouping a
+          whole episode back together is the resolver's job, and it groups on employer, title and
+          arrival time - which it has to anyway, for the older clients and the curls that send no
+          token at all. The token is not load bearing for that.
+
+          A missing token keeps the old behaviour exactly. An older client, a curl, or anything
+          that does not send one still gets a plain insert - this must not become a required field
+          on a path whose contract is to be invisible and to never refuse.
+        */
+        UUID episode = parseCaptureToken(body.getString("captureToken"));
+
+        /*
+          THE OBSERVATION, WRITTEN ALONGSIDE THE LEGACY ROW AND NOT INSTEAD OF IT.
+
+          Duplicate processing by design, and it stays that way until a stated period at zero
+          drift. The two sides carry the same correlation id, written by this one request, so
+          reconciliation can match them PAIRWISE: counting the two streams cannot detect drift,
+          because they are deliberately not equivalent - the observation stream also records
+          explicit searches, company selections and manager selections - and a missing observation
+          plus a duplicate write cancel out in a count and read as zero.
+
+          The risk this guards is the one worth being most afraid of here: today's bug is noisy,
+          and the new failure mode is SILENCE. If the observation path breaks, the product stops
+          learning what people search for and nothing says so, because the symptom is an absence.
+
+          FIRE AND FORGET, like everything else on this path. Section 10 of the search-flow
+          document: a visitor only knows they are searching, so no challenge or error may appear
+          here. The observation is composed into the chain rather than left dangling so a failure
+          is recovered rather than becoming an unhandled rejection, and it recovers to a null id.
+        */
+        final UUID correlationId = UUID.randomUUID();
+        final UUID searchAttemptId = UUID.randomUUID();
+        Future<Long> observationWritten = discovery == null
+            ? Future.succeededFuture(null)
+            : discovery.observe(episode, searchAttemptId, correlationId,
+                    DiscoveryTypes.ObservationKind.SNAPSHOT,
+                    new io.vertx.core.json.JsonObject()
+                        .put("name", name)
+                        .put("company", fCompany)
+                        .put("title", fTitle)
+                        .put("country", country)
+                        .put("state", fState),
+                    body.getLong("companyId"), null, null)
+                .otherwise(failure -> null);
+
+        return observationWritten.compose(observationId ->
+               managerRepo.countRecentUnknownSearches(null, submission.clientIp()).compose(searchesUsed -> {
         if (searchesUsed >= SubmissionLimits.DAILY_UNKNOWN_SEARCHES) {
             System.err.println("Unknown-search cap reached for this address; recording nothing for \""
                 + name + "\"");
@@ -7445,13 +7513,55 @@ public class ManagerService {
                 // able to mint public company rows without limit.
                 return companyIdForCapture(body.getLong("companyId"), fCompany, resolvedLogoUrl,
                                            submission.clientIp())
-                    .compose(resolvedCompanyId -> managerRepo.createPending(
-                        name, fCompany, fTitle, "active", country, fState, resolvedLogoUrl, resolvedCompanyId))
-                    .compose(row -> managerRepo.recordUnknownSearch(null, submission.clientIp(),
-                                                                    row == null ? null : row.getLong("id")))
-                    .mapEmpty();
+                    .compose(resolvedCompanyId -> {
+                        if (episode == null) {
+                            return managerRepo.createPending(name, fCompany, fTitle, "active",
+                                    country, fState, resolvedLogoUrl, resolvedCompanyId)
+                                .compose(row -> managerRepo.setCaptureCorrelation(
+                                            row == null ? null : row.getLong("id"), correlationId)
+                                    .compose(tagged -> managerRepo.recordUnknownSearch(
+                                            null, submission.clientIp(),
+                                            row == null ? null : row.getLong("id"))))
+                                .mapEmpty();
+                        }
+                        /*
+                          Claimed rather than read: only the claim is atomic, and two captures from
+                          the same episode can be in flight at once when somebody types quickly.
+                          The loser of that race finds manager_id already set and takes the plain
+                          insert, so the race costs an untokened row rather than a lost one.
+                        */
+                        return captureAttempts.claim(null, episode).compose(attempt -> {
+                            Long already = attempt.getLong("manager_id");
+                            if (already != null) {
+                                /*
+                                  This episode has already adopted a row, so this capture gets an
+                                  ordinary pending row of its own, and it IS counted against the
+                                  quota: it adds a row to the moderation queue, which is the thing
+                                  the quota exists to bound.
+                                */
+                                return managerRepo.createPending(name, fCompany, fTitle, "active",
+                                        country, fState, resolvedLogoUrl, resolvedCompanyId)
+                                    .compose(row -> managerRepo.setCaptureCorrelation(
+                                                row == null ? null : row.getLong("id"), correlationId)
+                                        .compose(tagged -> managerRepo.recordUnknownSearch(
+                                                null, submission.clientIp(),
+                                                row == null ? null : row.getLong("id"))))
+                                    .mapEmpty();
+                            }
+                            return managerRepo.generatePendingSlug(name)
+                                .compose(slug -> managerRepo.insertCapturedDraft(null, name,
+                                        fCompany, fTitle, country, fState, null, resolvedLogoUrl,
+                                        resolvedCompanyId, slug, episode))
+                                .compose(row -> managerRepo.setCaptureCorrelation(
+                                            row.getLong("id"), correlationId)
+                                    .compose(tagged -> captureAttempts.link(null, episode, row.getLong("id")))
+                                    .compose(linked -> managerRepo.recordUnknownSearch(null, submission.clientIp(),
+                                            row.getLong("id"))))
+                                .mapEmpty();
+                        });
+                    });
             });
-        });
+        }));
     }
 
     /**
@@ -8652,4 +8762,36 @@ public class ManagerService {
                     d.bestTitle()   == null ? null : d.bestTitle().name())
             .mapEmpty();
     }
+
+    /**
+     * A capture token from a request body, or null when it is absent or not a UUID.
+     *
+     * <p>Null rather than a failure on a malformed value: this path must never refuse. A client
+     * sending nonsense loses the one-row-per-episode behaviour and gets the plain insert, which is
+     * the behaviour everything had before the token existed.
+     */
+    /**
+     * The discovery pipeline, injected after construction like the auto-review service.
+     *
+     * <p>Nullable on purpose. {@code ManagerService} is constructed in both products and in a long
+     * list of tests, and making the pipeline a constructor argument would require every one of them
+     * to know about it. A null means the observation is simply not written, which is the same
+     * behaviour as the collection flag being off.
+     */
+    private ManagerDiscoveryService discovery;
+
+    public ManagerService withDiscovery(ManagerDiscoveryService discovery) {
+        this.discovery = discovery;
+        return this;
+    }
+
+    private static UUID parseCaptureToken(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException notAUuid) {
+            return null;
+        }
+    }
+
 }

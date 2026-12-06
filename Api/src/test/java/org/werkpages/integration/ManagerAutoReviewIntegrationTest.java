@@ -327,6 +327,78 @@ class ManagerAutoReviewIntegrationTest {
         }
     }
 
+    /*
+      THE OTHER THREE VALUE GATES, ON THE LIVE SUBMISSION PATH.
+
+      These four rules used to be four WHEN branches in firstGate's SQL and a second Java
+      implementation in DiscoveryGate. They are now one implementation, HardGate, reached by both,
+      and the refactor touched the path that decides whether a real submission is judged at all.
+
+      Only name_contains_contact_details had a test here. So the other three are added, asserted
+      through review() rather than against HardGate directly: a unit test on HardGate proves the
+      rule, and only this proves that firstGate still applies it to a real row, still returns the
+      same reason string, and still spends nothing when it refuses.
+    */
+
+    @Test
+    void aBlankOrOverlongNameIsGatedOnTheSubmissionPath() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+
+        long blank = insertPending("   ");
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(blank));
+        assertEquals("name_length", latestGate(blank), "a blank name is nothing to publish");
+
+        long overlong = insertPending("Q".repeat(121));
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(overlong));
+        assertEquals("name_length", latestGate(overlong), "121 characters is not a name");
+
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    @Test
+    void aControlCharacterInTheNameIsGatedOnTheSubmissionPath() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        long id = insertPending("Dale\u0007Winterbourne");
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("control_characters", latestGate(id));
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    @Test
+    void aNameThatIsMostlyNotLettersIsGatedOnTheSubmissionPath() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        long id = insertPending("4412 ///// 8899");
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("name_mostly_not_letters", latestGate(id));
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
+    /**
+     * The order the gates report in, which is the part a refactor is most likely to break.
+     *
+     * <p>A banned submitter whose manager name also carries an email address trips two rules. The
+     * database gates run first and always did, so it must still read {@code submitter_banned}: if
+     * the value checks were applied before the query's CASE, the operator would start seeing a
+     * different reason for the same submission and would have no way of knowing why.
+     */
+    @Test
+    void aDatabaseGateStillOutranksAValueGate() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        long id = insertPending("dale@acme.com");
+        await(pool.preparedQuery("INSERT INTO banned_users (user_id, reason, banned_by) VALUES ($1,'test','admin')")
+            .execute(Tuple.of(submitter)));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("submitter_banned", latestGate(id),
+            "the database gates come first, and that order is part of the contract");
+        verify(client, never()).reviewManager(any(), anyList());
+    }
+
     // ── the rule that keeps corrections away from publication ────────────────
 
     @Test
@@ -709,40 +781,43 @@ class ManagerAutoReviewIntegrationTest {
     }
 
     /**
-     * THE NIGHTLY BATCH REACHES THE ADMIN QUEUE, instead of spending itself on published rows.
+     * THE SWEEP JUDGES THE ADMIN QUEUE AND NOTHING ELSE. This is the $30 test.
      *
-     * <p>{@code findAwaitingAutoReview} selects {@code pending_approval}, {@code approved} AND
-     * {@code ghost}, which is deliberate: a verdict on a ghost raises a flag on something already
-     * published, and nothing else looks at ghosts at all. What was NOT deliberate is the order it
-     * took them in.
+     * <h2>What happened in production on 2026-12-02</h2>
      *
-     * <h2>What this broke, in production, on 2026-12-02</h2>
+     * <p>{@code findAwaitingAutoReview} selected {@code pending_approval}, {@code approved} AND
+     * {@code ghost}. This site holds roughly four thousand approved and ghost managers from a
+     * one-off government-records import, none of them judged. The pending queue was 132 rows, so
+     * the sweep cleared it in about twenty minutes and then spent the next four hours judging
+     * profiles that were ALREADY PUBLISHED, where an {@code approve} verdict does nothing at all.
      *
-     * <p>It was {@code ORDER BY created_at} alone, and this site holds roughly four thousand
-     * approved and ghost managers from a one-off government-records import, every one of them
-     * older than every pending submission. So the fifty oldest unjudged rows were fifty ancient
-     * published profiles, the whole batch went on those, and the admin queue the operator actually
-     * reads got no verdicts at all. At fifty a night it would have taken about eighty passes to
-     * reach the first pending row, paying the model each night to answer a question about profiles
-     * nobody was about to publish.
+     * <p>Measured: 1,098 verdicts, about $30, of which roughly 950 were {@code approve} on a row
+     * that was already public, and about three thousand rows of the same kind still waiting. The
+     * operator's report was "this is eating up my claude credits" with a queue that had barely
+     * moved.
      *
-     * <p>The operator's report was simply that no AI messages appeared on the managers. Nothing
-     * errored, the flag was on, the sweep ran, the verdicts were written. They were written about
-     * the wrong fifty managers.
+     * <p><b>Sorting pending first was the previous attempt and it was not enough.</b> An earlier
+     * version of this test asserted the ORDER, and passed: pending really did come first. It
+     * fixed which row the sweep starts on and left which rows it is allowed to touch, so the job
+     * still walked straight into the published backlog the moment the queue emptied - which, on a
+     * queue of 132 with a batch of 50 running every five minutes, is within the hour. Asserting
+     * an order where the defect is a scope is how this cost real money twice.
      *
-     * <p>So pending sorts first, and {@code created_at} still orders within each group: oldest
-     * submission first, which is the order the queue is worked in.
+     * <p>Reviewing published profiles is still worth doing and is NOT deleted: it moved to
+     * {@code findPublishedAwaitingQualityReview}, which nothing calls yet, so that it gets its own
+     * budget and its own decided set of permitted actions. One job with one budget over both
+     * populations is what made the expensive half invisible.
      */
     @Test
-    void theNightlyBatchJudgesPendingSubmissionsBeforeAlreadyPublishedOnes() throws Exception {
+    void theSweepNeverJudgesAnAlreadyPublishedProfile() throws Exception {
         /*
-          Ages chosen to be the production shape: the published rows are OLDER than the pending
-          one, so a plain created_at order puts them first and starves the queue. Set explicitly
-          rather than relying on insert order, because the bug is entirely about created_at.
+          The production shape: published rows OLDER than the pending one, which is what made the
+          old ORDER BY created_at starve the queue, and set explicitly rather than by insert order
+          because both the old bug and this one turn on created_at.
         */
-        long oldGhost     = insertManager("Ancient Ghost",    "ghost",            0);
-        long oldApproved  = insertApproved("Ancient Approved", 3);
-        long newPending   = insertPending("Fresh Submission");
+        long oldGhost    = insertManager("Ancient Ghost",     "ghost", 0);
+        long oldApproved = insertApproved("Ancient Approved", 3);
+        long newPending  = insertPending("Fresh Submission");
 
         await(pool.preparedQuery(
                 "UPDATE managers SET created_at = now() - interval '3 years' WHERE id = ANY($1)")
@@ -752,21 +827,26 @@ class ManagerAutoReviewIntegrationTest {
             .execute(Tuple.of(newPending)));
 
         /*
-          A limit of one. The whole defect is which row the batch spends itself on, so a batch of
-          one is the sharpest possible statement of it: with the old ORDER BY this returns a
-          three-year-old published profile and the pending submission is never reached.
+          A LIMIT LARGER THAN THE DATA. The order test used a limit of one, which is precisely why
+          it could pass while the defect was live: one row is always the pending one once pending
+          sorts first. Asking for more rows than exist is the only way to see what the predicate
+          actually admits.
         */
-        java.util.List<Long> first = await(managers.findAwaitingAutoReview(1));
+        java.util.List<Long> queue = await(managers.findAwaitingAutoReview(50));
 
-        assertEquals(java.util.List.of(newPending), first,
-            "the pending submission must be judged before profiles that are already public");
+        assertEquals(java.util.List.of(newPending), queue,
+            "the sweep may only reach the admin queue: a verdict on a published row buys nothing "
+          + "and roughly 950 of the first 1,098 purchased verdicts were exactly that");
 
-        // And the published rows are still judged, just afterwards: dropping them would give up
-        // the ghost flagging the query's own comment argues for.
-        java.util.List<Long> all = await(managers.findAwaitingAutoReview(50));
-        assertEquals(newPending, all.get(0), "pending first");
-        assertTrue(all.contains(oldGhost) && all.contains(oldApproved),
-            "live rows are deprioritised, NOT excluded");
+        /*
+          And the capability is still there, deliberately on its own query, so that "we stopped
+          paying for this" does not quietly become "we lost the ability to do it".
+        */
+        java.util.List<Long> published = await(managers.findPublishedAwaitingQualityReview(50));
+        assertTrue(published.contains(oldGhost) && published.contains(oldApproved),
+            "published rows move to their own workstream rather than being dropped");
+        assertTrue(!published.contains(newPending),
+            "and that workstream must not re-read the admin queue: it would double the spend");
     }
 
     private Row latest(long managerId) throws Exception {

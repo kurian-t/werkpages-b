@@ -938,6 +938,119 @@ class ManagerMergeIntegrationTest {
         assertEquals("accepted", roleRow(gone).getString("state"), "nothing was changed");
     }
 
+    /**
+     * THE ADMIN MERGE MUST NOT MOVE A MANAGER'S RATINGS ONTO A DIRECTOR ROLE.
+     *
+     * <p>This is the hole the contributor-side work did NOT close, and the two are easy to
+     * conflate. {@code RoleClaimService.resolveBySelection} was tightened so a stale selection is
+     * redirected only to a row proving the same employment: same employer, same
+     * {@code title_key}, same {@code start_day}, both periods known. That governs what a
+     * CONTRIBUTOR's selection may be silently repointed to.
+     *
+     * <p>{@code mergeRoles} is a different writer with its own checks, and it had four: the two
+     * roles differ, both exist, both belong to one manager, and both are at one employer. There
+     * was <b>no title check at all</b>. It then calls {@code redirectClaims}, which sets
+     * {@code resolved_role_id = equivalent_role} for every claim on the absorbed role. So an
+     * admin merging "Dispatch Manager" into "Dispatch Director" reattributed every rating of the
+     * manager job to the director job, and the ratings stayed live while doing it.
+     *
+     * <p>Employer alone cannot establish that two rows are one employment. A promotion is the
+     * ordinary case of two rows at one employer that are two different jobs, and it is exactly
+     * the case the rating attribution must survive: somebody rated Annika as Engineering Manager
+     * between 2020 and 2023, and that opinion is not about the Engineering Director she became.
+     *
+     * <p>Why no existing test saw it: every other role-merge test in this file seeds BOTH roles
+     * with the same title, usually "Dispatch Lead". Differing titles were never exercised, so the
+     * suite covered the merge thoroughly and never asked the question.
+     *
+     * <p>The refusal is the same shape as the cross-employer one, and deliberately so: it names
+     * what is wrong and the order of operations that fixes it. An admin whose two rows really are
+     * one job spelled two ways corrects the title first, through the career editor's
+     * {@code correct} intent, which keeps the row id and therefore leaves every rating attached
+     * by construction. Then the titles are equivalent and the merge goes through.
+     */
+    @Test
+    void aRoleMergeBetweenDifferentJobsIsRefusedAndTheRatingStays() throws Exception {
+        long gone = insertRole(survivor, "Dispatch Manager",  "2020-01-01T00:00:00Z");
+        long keep = insertRole(survivor, "Dispatch Director", "2023-02-01T00:00:00Z");
+        UUID author = insertUser("auth0|promotion-not-a-duplicate");
+        long claim  = insertClaimSelecting(survivor, "Dispatch Manager", author, gone);
+        resolveClaim(claim, gone);
+        UUID rating = insertClaimedReview(survivor, claim, "Ada L");
+
+        Exception e = assertThrows(Exception.class,
+            () -> await(merges.mergeRoles(survivor, keep, gone, admin)));
+        assertTrue(String.valueOf(e.getMessage()).contains("different jobs"),
+            "a promotion is two jobs at one employer, and merging them would reattribute the "
+          + "manager-era ratings to the director role. Got: " + e.getMessage());
+
+        assertEquals("accepted", roleRow(gone).getString("state"),
+            "the earlier job is still a job, not an absorbed duplicate");
+        assertNull(roleRow(gone).getLong("superseded_by"));
+        assertEquals(gone, (long) claimRow(claim).getLong("resolved_role_id"),
+            "and the rating is still attributed to the job it was actually about");
+        assertEquals("live", dispositionOf(rating), "nothing was held or withdrawn");
+    }
+
+    /**
+     * The other half of the same rule: a genuine duplicate still merges.
+     *
+     * <p>A guard that refused everything would be no better than none, so this isolates the title
+     * clause. Both periods are KNOWN and the start days DIFFER, which is the condition that
+     * refuses the test above; the only difference here is that the titles name one job. So if
+     * this passes and that one is refused, the title clause is doing the work and not the dates.
+     *
+     * <p>"Ops Director" and "Director of Operations" are one job spelled two ways, which is what
+     * {@code TitleEquivalence.sameRole} is for, and it is the same helper the correction path
+     * uses, so the two notions of "the same role" cannot drift apart.
+     */
+    @Test
+    void aRoleMergeBetweenTwoSpellingsOfOneJobStillWorks() throws Exception {
+        long keep = insertRole(survivor, "Director of Operations", "2020-01-01T00:00:00Z");
+        long gone = insertRole(survivor, "Ops Director",           "2021-06-01T00:00:00Z");
+        UUID author = insertUser("auth0|same-job-two-spellings");
+        long claim  = insertClaimSelecting(survivor, "Ops Director", author, gone);
+        resolveClaim(claim, gone);
+        UUID rating = insertClaimedReview(survivor, claim, "Bea M");
+
+        JsonObject m = await(merges.mergeRoles(survivor, keep, gone, admin));
+
+        assertEquals(1, m.getInteger("rolesSuperseded"));
+        assertEquals("superseded", roleRow(gone).getString("state"));
+        assertEquals(keep, (long) claimRow(claim).getLong("resolved_role_id"),
+            "one job, so carrying the attribution to the surviving record is correct");
+        assertEquals("live", dispositionOf(rating));
+    }
+
+    /**
+     * AND THE MOST COMMON LEGITIMATE MERGE OF ALL: two titles that share nothing, one employment.
+     *
+     * <p>This is the case that made the first version of the guard wrong, and it is pinned here
+     * rather than left to the test in {@code ModerationIntegrationTest} that happened to catch it.
+     * An admin cleaning up a duplicate very often has two rows whose wording differs completely
+     * and which are still one job, one of the titles simply being wrong.
+     *
+     * <p>What makes it one employment is the <b>shared start day</b>. The dates do not say "two
+     * jobs", so the platform does not overrule an admin who has deliberately chosen these two
+     * rows. Refusing on unequal titles alone would have blocked the single most common legitimate
+     * use of this operation.
+     */
+    @Test
+    void aRoleMergeOfTwoWordingsSharingAStartDayIsAllowed() throws Exception {
+        long keep = insertRole(survivor, "Dispatch Lead",    "2023-03-01T00:00:00Z");
+        long gone = insertRole(survivor, "Depot Supervisor", "2023-03-01T00:00:00Z");
+        UUID author = insertUser("auth0|one-job-wrong-title");
+        long claim  = insertClaimSelecting(survivor, "Depot Supervisor", author, gone);
+        resolveClaim(claim, gone);
+        UUID rating = insertClaimedReview(survivor, claim, "Cal N");
+
+        JsonObject m = await(merges.mergeRoles(survivor, keep, gone, admin));
+
+        assertEquals(1, m.getInteger("rolesSuperseded"));
+        assertEquals(keep, (long) claimRow(claim).getLong("resolved_role_id"));
+        assertEquals("live", dispositionOf(rating), "the rating is carried, not held");
+    }
+
     @Test
     void aRoleMergeHoldsTheSecondClaimOfOneContributor() throws Exception {
         long keep = insertRole(survivor, "Dispatch Lead", "2020-01-01T00:00:00Z");

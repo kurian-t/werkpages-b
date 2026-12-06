@@ -366,19 +366,79 @@ class RoleNormalizationIntegrationTest {
         assertTrue(titles.contains("Associate Vice President"), titles.toString());
     }
 
+    /**
+     * The catalogue entry and the live usage collapse to ONE suggestion, carrying the usage count.
+     *
+     * <h2>This test asserted the opposite until it was corrected, and V120 is why</h2>
+     *
+     * <p>It read {@code assertEquals("Store manager", ...)} with the comment "what people here
+     * actually wrote wins over the catalogue's spelling". That was the contract when it was
+     * written. V120 then moved the house spelling into the database, as a rule on every write:
+     * its third step is "if the result's normalised key matches exactly one {@code job_titles}
+     * row, store THAT row's text", so a manager inserted as "Store manager" while the catalogue
+     * holds "Store Manager" <b>is stored as "Store Manager"</b>.
+     *
+     * <p>Which means the premise was no longer reachable. There is no way for a manager row to
+     * hold a non-house spelling of a catalogued title, so "the live spelling" and "the
+     * catalogue's spelling" are the same string and the old assertion could never pass again. The
+     * behaviour is right and the test documented a superseded rule.
+     *
+     * <p>So it now asserts what still matters, and asserts the cause as well rather than leaving
+     * the next reader to rediscover V120: the rows really were housed on write, the two sources
+     * collapse to one suggestion rather than appearing twice, and the count of real usage comes
+     * through. A title the catalogue has never seen is stored exactly as typed - V120 says so
+     * explicitly - and {@code aTitleTheCatalogueHasNeverSeenKeepsItsOwnSpelling} below covers
+     * that half.
+     */
     @Test
-    void aSpellingPeopleHereUseOutranksTheCatalogueAndIsNotDuplicatedByIt() throws Exception {
-        // The catalogue holds the canonical form; two people here wrote it differently.
+    void aCatalogueEntryAndTheLiveSpellingCollapseToOneSuggestion() throws Exception {
         insertCatalogueTitle("Store Manager", null);
-        insertManager("A", "Store manager", "approved", null);
-        insertManager("B", "Store manager", "approved", null);
+        // By id, because insertManager suffixes the name with a UUID to keep rows distinct - a
+        // WHERE on 'A' matches nothing, which is how this assertion first came back empty.
+        long first  = insertManager("A", "Store manager", "approved", null);
+        long second = insertManager("B", "Store manager", "approved", null);
+
+        // THE CAUSE, asserted first. Without this line the assertion below looks like the
+        // catalogue outranking live usage, which is not what is happening.
+        JsonArray housed = await(pool.preparedQuery(
+                "SELECT title FROM managers WHERE id = ANY($1) ORDER BY id")
+            .execute(Tuple.of(new Long[] { first, second }))
+            .map(rs -> {
+                JsonArray titles = new JsonArray();
+                for (Row r : rs) titles.add(r.getString("title"));
+                return titles;
+            }));
+        assertEquals(new JsonArray().add("Store Manager").add("Store Manager"), housed,
+            "V120 holds every write to the house spelling, so the live rows ARE the catalogue's "
+          + "spelling and there is no second spelling for a suggestion to prefer");
 
         JsonArray results = await(service.suggestTitles("store"));
 
         assertEquals(1, results.size(),
             "the catalogue entry keys the same as the live spelling, so it must not appear twice");
-        assertEquals("Store manager", results.getJsonObject(0).getString("title"),
-            "what people here actually wrote wins over the catalogue's spelling");
+        assertEquals("Store Manager", results.getJsonObject(0).getString("title"));
+        assertEquals(2, results.getJsonObject(0).getInteger("usageCount"),
+            "the suggestion is the live one, which is what carries a usage count: a catalogue "
+          + "row alone reports zero");
+    }
+
+    /**
+     * And the other half of V120: a title the catalogue has never seen keeps the typed spelling.
+     *
+     * <p>This is what makes the test above a statement about the house rule rather than about the
+     * catalogue winning. "Nothing can canonicalise wording it has no entry for" - V120's own
+     * words - so here the live spelling is the only spelling, and it is what comes back.
+     */
+    @Test
+    void aTitleTheCatalogueHasNeverSeenKeepsItsOwnSpelling() throws Exception {
+        insertManager("C", "Yard foreperson", "approved", null);
+        insertManager("D", "Yard foreperson", "approved", null);
+
+        JsonArray results = await(service.suggestTitles("yard"));
+
+        assertEquals(1, results.size());
+        assertEquals("Yard foreperson", results.getJsonObject(0).getString("title"),
+            "no catalogue entry, so nothing rewrote it and the typed spelling is the spelling");
         assertEquals(2, results.getJsonObject(0).getInteger("usageCount"));
     }
 

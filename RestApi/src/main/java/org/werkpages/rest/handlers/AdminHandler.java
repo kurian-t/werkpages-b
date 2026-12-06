@@ -3,6 +3,8 @@ package org.werkpages.rest.handlers;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
+
+import org.werkpages.service.ManagerDiscoveryService;
 import org.werkpages.service.AdminService;
 import org.werkpages.service.DeduplicationJob;
 import org.werkpages.service.IndustryClassificationJob;
@@ -955,6 +957,266 @@ public class AdminHandler {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // ── the manager-discovery admin surface ──────────────────────────────────
+
+    /**
+     * Three lists, not one.
+     *
+     * <p>{@code needs-you} is work. {@code awaiting} is the pipeline still working, which is
+     * inspectable and deliberately not presented as a task. {@code resolved} is history. Today's
+     * single list of pending managers cannot make that distinction, and it is most of why an
+     * operator cannot tell how much work they have.
+     */
+    public void handleDiscoveryQueue(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                String queue = ctx.request().getParam("queue");
+                int limit  = intParam(ctx, "limit", 50, 200);
+                int offset = intParam(ctx, "offset", 0, Integer.MAX_VALUE);
+                discovery.adminQueue(queue, limit, offset)
+                    .onSuccess(body -> ok(ctx, body))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    /** One candidate: its fields with provenance, what built it, and every decision taken. */
+    public void handleDiscoveryCandidate(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                long id;
+                try {
+                    id = Long.parseLong(ctx.pathParam("id"));
+                } catch (NumberFormatException notANumber) {
+                    ctx.response().setStatusCode(400).putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("error", "Invalid candidate id").encode());
+                    return;
+                }
+                discovery.adminCandidate(id)
+                    .onSuccess(body -> ok(ctx, body))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    /**
+     * The numbers that answer "is this working", which are not the ones that answer "is it cheap".
+     *
+     * <p>Cost per call looked excellent on 2026-12-02 and hid the problem completely: 1,098
+     * verdicts, roughly 950 of them about rows already published. Cost per RESOLVED candidate and
+     * the escalation rate are the two that would have shown it, so both are here beside the budget.
+     */
+    public void handleDiscoveryMetrics(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                discovery.metrics(intParam(ctx, "days", 7, 90))
+                    .onSuccess(body -> ok(ctx, body))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    /** Holds a candidate. The engine writes nothing to it afterwards. */
+    public void handleDiscoveryLock(RoutingContext ctx) {
+        discoveryWrite(ctx, true);
+    }
+
+    /** Hands it back for re-evaluation, which is not the same as declaring it fine. */
+    public void handleDiscoveryUnlock(RoutingContext ctx) {
+        discoveryWrite(ctx, false);
+    }
+
+    private void discoveryWrite(RoutingContext ctx, boolean lock) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                long id;
+                try {
+                    id = Long.parseLong(ctx.pathParam("id"));
+                } catch (NumberFormatException notANumber) {
+                    ctx.response().setStatusCode(400).putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("error", "Invalid candidate id").encode());
+                    return;
+                }
+                JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+                String note = body == null ? null : body.getString("note");
+                (lock ? discovery.adminLock(id, adminId, note) : discovery.adminUnlock(id, adminId))
+                    .onSuccess(result -> ok(ctx, result))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+
+    // ── the actions that resolve a case ──────────────────────────────────────
+    //
+    // Every one of them takes the REVISION the operator was looking at, except uncombine and
+    // split, which are decisions about lineage rather than about the candidate's content. Two
+    // admins on the same screen must not both act on a row one of them has already changed, and a
+    // 409 telling the second to look again is the only answer that does not silently discard
+    // somebody's judgement.
+
+    public void handleDiscoveryPublish(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            Integer revision = body == null ? null : body.getInteger("revision");
+            if (revision == null) return null;
+            return discovery.adminPublish(id, revision, adminId, body.getString("note"));
+        }, "A revision is required, so that two admins cannot both act on the same row");
+    }
+
+    public void handleDiscoveryDismiss(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            Integer revision = body == null ? null : body.getInteger("revision");
+            if (revision == null) return null;
+            return discovery.adminDismiss(id, revision, adminId, body.getString("note"));
+        }, "A revision is required, so that two admins cannot both act on the same row");
+    }
+
+    public void handleDiscoveryAssociate(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            Integer revision = body == null ? null : body.getInteger("revision");
+            Long managerId   = body == null ? null : body.getLong("managerId");
+            if (revision == null || managerId == null) return null;
+            return discovery.adminAssociate(id, revision, managerId, adminId,
+                                            body.getString("note"));
+        }, "A revision and a managerId are both required");
+    }
+
+    public void handleDiscoveryCombine(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            Integer revision = body == null ? null : body.getInteger("revision");
+            Long survivorId  = body == null ? null : body.getLong("survivorId");
+            if (revision == null || survivorId == null) return null;
+            return discovery.adminCombine(id, revision, survivorId, adminId,
+                                          body.getString("note"));
+        }, "A revision and a survivorId are both required");
+    }
+
+    public void handleDiscoveryUncombine(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> discovery.adminUncombine(
+            id, adminId, body == null ? null : body.getString("note")), null);
+    }
+
+    public void handleDiscoverySplit(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            io.vertx.core.json.JsonArray named = body == null
+                ? null : body.getJsonArray("observationIds");
+            if (named == null || named.isEmpty()) return null;
+            java.util.List<Long> ids = new java.util.ArrayList<>();
+            for (Object o : named) {
+                if (o instanceof Number n) ids.add(n.longValue());
+            }
+            if (ids.isEmpty()) return null;
+            return discovery.adminSplit(id, ids, adminId, body.getString("note"));
+        }, "Name the observations to split out: a split that moves nothing is a lock");
+    }
+
+    /** One action: admin, a candidate id, a body, and a service call that may refuse the body. */
+    private interface DiscoveryAction {
+        io.vertx.core.Future<JsonObject> run(long candidateId, java.util.UUID adminId,
+                                             JsonObject body);
+    }
+
+    /**
+     * The shape all six share: admin check, service present, id parses, body usable, call.
+     *
+     * <p>Written once because six copies of "is the caller an admin" is six places for one of them
+     * to be forgotten, and an admin endpoint that forgot is not a bug anybody notices from the
+     * outside until it matters.
+     */
+    private void discoveryAction(RoutingContext ctx, DiscoveryAction action, String bodyRequired) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                long id;
+                try {
+                    id = Long.parseLong(ctx.pathParam("id"));
+                } catch (NumberFormatException notANumber) {
+                    ctx.response().setStatusCode(400).putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("error", "Invalid candidate id").encode());
+                    return;
+                }
+                JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+                io.vertx.core.Future<JsonObject> running = action.run(id, adminId, body);
+                if (running == null) {
+                    ctx.response().setStatusCode(400).putHeader("Content-Type", "application/json")
+                        .end(new JsonObject().put("error", bodyRequired).encode());
+                    return;
+                }
+                running
+                    .onSuccess(result -> ok(ctx, result))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    /**
+     * Honours a removal request: erases the person from the pipeline and suppresses the identity so
+     * it cannot be rebuilt.
+     *
+     * <p>One transaction, because half an erasure is worse than none - it leaves the data and loses
+     * the record that removal was asked for. And erasing without suppressing means the next search
+     * recreates them, which is the risk novel to a pipeline that reconstructs people from searches.
+     */
+    public void handleDiscoverySuppress(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .onSuccess(adminId -> {
+                if (discovery == null) { notConfigured(ctx); return; }
+                JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+                if (body == null || body.getString("name") == null
+                    || body.getString("name").isBlank()) {
+                    ctx.response().setStatusCode(400).putHeader("Content-Type", "application/json")
+                        .end(new JsonObject()
+                            .put("error", "A name is required: a blank one would suppress everybody")
+                            .encode());
+                    return;
+                }
+                String reason = body.getString("reason", "removal_request");
+                discovery.eraseIdentity(body.getString("name"), body.getString("company"),
+                                        reason, adminId, body.getString("note"))
+                    .onSuccess(removed -> ok(ctx, new JsonObject()
+                        .put("observationsErased", removed[0])
+                        .put("candidatesErased", removed[1])
+                        .put("evidenceErased", removed[2])
+                        .put("suppressed", true)))
+                    .onFailure(err -> ManagersHandler.handleError(ctx, err));
+            })
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    private static void notConfigured(RoutingContext ctx) {
+        ctx.response().setStatusCode(503).putHeader("Content-Type", "application/json")
+            .end(new JsonObject().put("error", "Manager discovery not configured").encode());
+    }
+
+    private static int intParam(RoutingContext ctx, String name, int fallback, int max) {
+        String raw = ctx.request().getParam(name);
+        if (raw == null || raw.isBlank()) return fallback;
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return parsed < 0 ? fallback : Math.min(parsed, max);
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    /** Wired after construction, like the company-stats rebuilder. */
+    public AdminHandler withDiscovery(ManagerDiscoveryService discovery) {
+        this.discovery = discovery;
+        return this;
+    }
+
+    private ManagerDiscoveryService discovery;
 
     private static void ok(RoutingContext ctx, JsonObject body) {
         ctx.response().setStatusCode(200).putHeader("Content-Type", "application/json").end(body.encode());

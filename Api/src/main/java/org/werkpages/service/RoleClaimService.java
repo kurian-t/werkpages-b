@@ -333,13 +333,85 @@ public final class RoleClaimService {
     public Future<Resolution> resolveBySelection(SqlConnection tx, long claimId, long managerId,
                                                  long companyId, long selectedRoleId) {
         return tx.preparedQuery("""
-                SELECT id, state, manager_id, company_id
-                  FROM career_history
-                 WHERE id         = $1
-                   AND manager_id = $2
-                   AND company_id = $3
-                   AND state IN ('proposed','accepted')
-                 FOR SHARE
+                /*
+                  THE SELECTION IS RESOLVED THROUGH surviving_role(), AND ONLY WHERE THE SURVIVOR
+                  IS PROVABLY THE SAME EMPLOYMENT.
+
+                  <h2>Why the three-field test and not "same employer"</h2>
+
+                  Supersession has three creators and only one of them proves equivalence:
+
+                    1. ManagerMergeService.mergeRoles, the MANAGER merge. Builds role_plan from
+                       company_id AND title_key AND start_day equal, with both periods known. A
+                       strict duplicate of one employment, recorded twice because two profiles for
+                       one person were merged. REDIRECTING IS CORRECT.
+                    2. ManagerMergeService.mergeRoles(managerId, keep, superseded), the ADMIN role
+                       merge. Requires the same manager and the same company and CHECKS NO TITLE:
+                       its own comment says "this caller has already decided which role supersedes
+                       which, so there is nothing to detect". An admin may therefore merge
+                       "Engineering Manager" into "Engineering Director" at one employer. That is
+                       their judgement to make about the record; it is NOT proof that the two
+                       titles describe one job. REDIRECTING WOULD TURN A REVIEW OF THE MANAGER
+                       ROLE INTO A REVIEW OF THE DIRECTOR ROLE.
+                    3. CareerChangeSetApplier.applySupersede, the career editor. Only for an
+                       employment "whose employer was wrong", so the survivor is at a DIFFERENT
+                       company. Excluded by the company test, which is right: quietly attributing
+                       somebody's rating to another employer is worse than asking them to look
+                       again.
+
+                  An earlier version of this query tested manager_id and company_id alone, which
+                  is matching on employer, and case 2 goes straight through it. So the predicate
+                  is now the one mergeRoles itself uses to DETECT a duplicate: same employer, same
+                  normalised title, same start day, both periods known. Equality is transitive, so
+                  comparing the ends of a redirect chain is sound however many hops it has.
+
+                  <h2>What a typo correction actually does, because this comment used to be wrong</h2>
+
+                  Nothing. A title or date fix is intent `correct`: it writes the SAME row, the id
+                  does not change, and every rating claimed through it is untouched by
+                  construction. A selection cannot go stale because of one. This redirect exists
+                  for case 1 and for nothing else.
+
+                  <h2>And a promotion</h2>
+
+                  Is intent `add`. It creates a distinct employment and leaves the earlier one
+                  `accepted`, so both stay independently selectable and rateable and neither
+                  supersedes the other. Nothing here can reach a promotion, and
+                  aPromotionKeepsTwoIndependentlyRateableJobs proves it.
+
+                  FOR SHARE on the SURVIVING row, which is the row the rating is attributed to and
+                  therefore the one whose state must not change under this transaction. Locking
+                  the selected row instead would leave the survivor free to move.
+                */
+                SELECT survivor.id, survivor.state, survivor.manager_id, survivor.company_id,
+                       selected.id AS selected_id, selected.state AS selected_state
+                  FROM career_history selected
+                  JOIN career_history survivor
+                    ON survivor.id = surviving_role(selected.id)
+                 WHERE selected.id         = $1
+                   AND survivor.manager_id = $2
+                   AND survivor.company_id = $3
+                   AND survivor.state IN ('proposed','accepted')
+                   /*
+                     AND NOT A ROLE THE PIPELINE RESEARCHED AND NOBODY HAS ACCEPTED (V128).
+
+                     findSelectableEmployments does not offer one, so a legitimate client cannot
+                     hold its id. A role id in a request body is an assertion rather than a fact,
+                     which is the same reasoning findPubliclyVisibleId exists for, so the write
+                     path refuses it independently of what the picker showed.
+                   */
+                   AND NOT career_row_is_unaccepted_research(survivor.state, survivor.source)
+                   /*
+                     EITHER the selection was honoured, OR the survivor is provably the same
+                     employment. The first branch is the ordinary case and must not be made to
+                     satisfy a duplicate test it has no reason to.
+                   */
+                   AND (survivor.id = selected.id
+                        OR (survivor.company_id = selected.company_id
+                            AND survivor.title_key = selected.title_key
+                            AND survivor.start_day IS NOT DISTINCT FROM selected.start_day
+                            AND survivor.period_known AND selected.period_known))
+                 FOR SHARE OF survivor
                 """)
             .execute(Tuple.of(selectedRoleId, managerId, companyId))
             .compose(rs -> {
@@ -347,6 +419,16 @@ public final class RoleClaimService {
                     return Future.failedFuture(new StaleSelectionException(
                         "The employment you selected is no longer available. Choose again."));
                 }
+                /*
+                  EVERYTHING BELOW USES THE SURVIVOR'S ID, not the id that was selected.
+
+                  That is the whole redirection. The duplicate check has to ask "has this person
+                  already rated THIS JOB", and asking it about a superseded row would answer no
+                  while the claim it duplicates sits against the survivor - so the insert would
+                  reach role_claims_one_per_contributor_per_role and come back as a raw 23505,
+                  which is the exact failure the check exists to prevent.
+                */
+                final long roleId = rs.iterator().next().getLong("id");
                 /*
                   ALREADY RATED THIS JOB: A DUPLICATE, NOT A FAILURE.
 
@@ -377,18 +459,18 @@ public final class RoleClaimService {
                            AND me.user_id IS NOT NULL
                          LIMIT 1
                         """)
-                    .execute(Tuple.of(claimId, selectedRoleId))
+                    .execute(Tuple.of(claimId, roleId))
                     .compose(dup -> {
                         if (dup.rowCount() == 1) {
                             long original = dup.iterator().next().getLong("id");
                             return markDuplicate(tx, claimId, original)
-                                .map(v -> new Resolution(selectedRoleId, "duplicate", null, null));
+                                .map(v -> new Resolution(roleId, "duplicate", null, null));
                         }
                         // 'linked' either way. A proposed role links exactly as an accepted one
                         // does; the difference is only whether the rating can be live yet, and
                         // that is settle()'s question, not this one.
-                        return link(tx, claimId, selectedRoleId, "linked")
-                            .map(v -> new Resolution(selectedRoleId, "linked", null, null));
+                        return link(tx, claimId, roleId, "linked")
+                            .map(v -> new Resolution(roleId, "linked", null, null));
                     });
             });
     }
@@ -552,7 +634,27 @@ public final class RoleClaimService {
         return tx.preparedQuery("""
                 UPDATE role_claims
                    SET resolved_role_id = $2, resolution = $3, resolved_at = now(),
-                       updated_at = now()
+                       updated_at = now(),
+                       /*
+                         A REDIRECTION SAYS SO, which is what the constraint beside it demands:
+                         claim_selection_is_honoured_or_canonicalized allows resolved_role_id to
+                         differ from selected_role_id only when canonicalized_at is set.
+
+                         canonicalized_from is the role they CHOSE, which is the row that was
+                         superseded. canonicalized_by stays null: the platform did this, with
+                         nobody deciding, and record_claim_resolution() already treats a null
+                         actor as the record rather than a gap in it. V127 relaxed the
+                         completeness constraint to agree.
+
+                         Both branches are written in one statement rather than two code paths,
+                         because a selection honoured and a selection redirected differ in these
+                         two columns and in nothing else.
+                       */
+                       canonicalized_at   = CASE WHEN selected_role_id IS NOT NULL
+                                                  AND selected_role_id <> $2 THEN now() END,
+                       canonicalized_from = CASE WHEN selected_role_id IS NOT NULL
+                                                  AND selected_role_id <> $2
+                                                 THEN selected_role_id END
                  WHERE id = $1 AND resolved_at IS NULL
                 """)
             .execute(Tuple.of(claimId, roleId, resolution))

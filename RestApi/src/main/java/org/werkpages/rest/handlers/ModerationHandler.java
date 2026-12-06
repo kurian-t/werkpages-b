@@ -201,6 +201,30 @@ public class ModerationHandler {
             .onFailure(err -> ManagersHandler.handleError(ctx, err));
     }
 
+    // ── GET and PUT /api/admin/moderation/ai-processing ───────────────────
+
+    public void handleGetAiProcessing(RoutingContext ctx) {
+        service.aiProcessing(ctx.get("auth0Id"))
+            .onSuccess(json -> ok(ctx, json))
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    public void handleSetAiProcessing(RoutingContext ctx) {
+        JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+        Boolean enabled = body == null ? null : body.getBoolean("enabled");
+        if (enabled == null) {
+            /*
+              EXPLICIT, NOT DEFAULTED. A missing or non-boolean "enabled" is refused rather than
+              read as false: defaulting would let a malformed request pause the platform's paid
+              work, which is the one direction this endpoint must never take by accident.
+            */
+            bad(ctx, "enabled is required and must be true or false"); return;
+        }
+        service.setAiProcessing(ctx.get("auth0Id"), enabled)
+            .onSuccess(json -> ok(ctx, json))
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
     // ── GET /api/admin/moderation/held-ratings ───────────────────────────────
 
     public void handleHeldRatings(RoutingContext ctx) {
