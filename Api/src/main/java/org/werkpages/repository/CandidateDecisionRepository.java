@@ -106,6 +106,67 @@ public class CandidateDecisionRepository {
                       policyVersion, reason, null, false, counterpartCandidateId);
     }
 
+
+    /**
+     * Records that a stage FAILED, at most once per candidate revision per distinct reason.
+     *
+     * <h2>Why this exists</h2>
+     *
+     * <p>A swallowed stage failure is invisible and therefore permanent. {@code
+     * ManagerDiscoveryService.resolveIdentity} recovers from any failure by writing one line to
+     * stderr and carrying the candidate forward untouched, which is the right behaviour - a stage
+     * that could not answer must not be read as having answered "no", and the candidate must stay
+     * retryable. But untouched also meant unrecorded, and "Column city does not exist" ran on every
+     * candidate on every pass in production while every table said the pipeline was simply quiet.
+     *
+     * <h2>Why {@code defer}, and why not a new action</h2>
+     *
+     * <p>{@code defer} is what actually happened: the stage declined to decide and the candidate
+     * waits. {@code action} carries a CHECK constraint, so a {@code stage_failed} action would need
+     * a migration in a stream this repository does not own, for a value that would mean the same
+     * thing to every reader of the trail. The reason text is prefixed so the failures are one
+     * {@code LIKE} away:
+     *
+     * <pre>SELECT * FROM candidate_decisions WHERE reason LIKE 'stage failed:%'</pre>
+     *
+     * <h2>Why deduplicated, and on what</h2>
+     *
+     * <p>The failure mode this is for repeats every pass, so recording unconditionally would turn
+     * one bug into millions of rows and bury the trail it is supposed to make readable. The key is
+     * (candidate, revision, reason): a failure that is still the same failure against the same row
+     * is the same fact, already on the record. A DIFFERENT message, or the same message after the
+     * candidate moved, is new information and is written.
+     *
+     * <p>Deliberately NOT keyed on time: "once an hour" would make the row count depend on the
+     * sweep interval, and section 1 of this work exists because a sweep interval was changed.
+     *
+     * <p>Not idempotent by constraint but by {@code WHERE NOT EXISTS}, which is honest about what it
+     * is: two concurrent passes over one candidate could both insert, and two identical rows in an
+     * audit trail is a cosmetic fault, not a correctness one. A unique index would need a
+     * migration and would forbid a legitimate repeat after a revision rolled over.
+     *
+     * @return the new row's id, or null when the identical failure was already recorded
+     */
+    public Future<Long> recordStageFailure(long candidateId, int candidateRevision,
+                                           int policyVersion, String reason) {
+        String text = reason == null || reason.isBlank()
+            ? "stage failed: no message"
+            : "stage failed: " + reason;
+        return db.preparedQuery("""
+                INSERT INTO candidate_decisions
+                  (candidate_id, candidate_revision, action, decided_by, policy_version, reason)
+                SELECT $1, $2, $3, $4, $5, $6
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM candidate_decisions
+                    WHERE candidate_id = $1 AND candidate_revision = $2 AND reason = $6
+                 )
+                RETURNING id
+                """)
+            .execute(Tuple.of(candidateId, candidateRevision, ACTION_DEFER, BY_ENGINE,
+                              policyVersion, text))
+            .map(rows -> rows.rowCount() == 0 ? null : rows.iterator().next().getLong("id"));
+    }
+
     /** A candidate's full history, newest first. What the admin card shows when expanded. */
     public Future<List<Row>> historyOf(long candidateId) {
         return db.preparedQuery("""

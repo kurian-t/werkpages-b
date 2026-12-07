@@ -502,7 +502,58 @@ public class ManagerDiscoveryService {
             .compose(membership -> buildInput(candidate)
                 .compose(input -> identityResolver.resolve(candidate, input, membership)))
             .compose(resolution -> {
-                if (!resolution.stored()) return Future.succeededFuture(candidate);
+                if (!resolution.stored()) {
+                    /*
+                      THE ALLOWANCE IS SPENT, SO A PERSON TAKES IT. Not retried quietly for ever
+                      and not dropped quietly for ever: needs_admin_review is the existing visible
+                      state, already in the admin queue, and the decision row says how many paid
+                      attempts were made and why it stopped.
+
+                      The candidate and everything observed about it are untouched - the state
+                      move bumps the revision and leaves the fields, the confidences and the
+                      resolution fingerprint alone - so an admin can correct a value, which
+                      changes the question, which resets the allowance by construction.
+                    */
+                    if (resolution.disposition()
+                            == CandidateIdentityResolver.Disposition.ATTEMPTS_EXHAUSTED) {
+                        return candidates.transition(null, id,
+                                    candidate.getInteger("revision"),
+                                    CandidateState.NEEDS_ADMIN_REVIEW.wireName())
+                            .compose(moved -> decisions.recordStageFailure(id,
+                                        candidate.getInteger("revision"),
+                                        PublicationPolicy.active().version(),
+                                        "identity resolution: " + resolution.reason()))
+                            .otherwiseEmpty()
+                            .map(ignored -> candidate);
+                    }
+                    /*
+                      THE SECOND INVISIBLE CHANNEL, and in production the commoner one.
+
+                      resolve() has its own recover, which turns a failed provider call into a
+                      SUCCEEDED future carrying Disposition.FAILED. So it never reaches the recover
+                      below - it arrives here, as a resolution that stored nothing, and every
+                      not-stored outcome was treated identically and dropped.
+
+                      Most of those outcomes are not faults and must stay silent: DISABLED,
+                      SERVED_FROM_CACHE, NOT_APPLICABLE, BUDGET_EXHAUSTED, ALREADY_IN_FLIGHT and
+                      PAUSED_BY_ADMIN are all the pipeline working as designed, and recording them
+                      would bury the trail in noise - a paused switch would write a row per
+                      candidate per pass for as long as it stayed off.
+
+                      FAILED is the exception: a call that was attempted, settled against the
+                      budget, and produced nothing. That is money spent with no result, which is
+                      exactly what an operator needs to be able to find. Still retryable: nothing
+                      about the candidate changes.
+                    */
+                    if (resolution.disposition() == CandidateIdentityResolver.Disposition.FAILED) {
+                        return decisions.recordStageFailure(id, candidate.getInteger("revision"),
+                                    PublicationPolicy.active().version(),
+                                    "identity resolution: " + resolution.reason())
+                            .otherwiseEmpty()
+                            .map(ignored -> candidate);
+                    }
+                    return Future.succeededFuture(candidate);
+                }
                 /*
                   THE VERDICT IS AUDITED EVEN WHEN IT CHANGES NOTHING ELSE. A paid call whose
                   answer leaves no trace is a call nobody can account for, and "why did this
@@ -522,9 +573,37 @@ public class ManagerDiscoveryService {
                 });
             })
             .recover(failure -> {
+                /*
+                  VISIBLE AND STILL RETRYABLE, which are two requirements and not one.
+
+                  RETRYABLE: the candidate is returned exactly as it was read. No fingerprint, no
+                  state change, no confidence written - so the next pass asks the question again.
+                  A stage that could not answer must never read as having answered, because
+                  "the call failed" and "the model was unconvinced" would then be the same row.
+
+                  VISIBLE: and that is what was missing. This recover wrote one line to stderr and
+                  nothing else, so `Column city does not exist` failed on every candidate on every
+                  pass in production while candidate_decisions, the candidate rows and the budget
+                  ledger all read like a quiet week. stderr in a container nobody is tailing is not
+                  observability. recordStageFailure puts it on the candidate's own trail, which is
+                  both queryable and already rendered on the admin card.
+
+                  Deduplicated per (candidate, revision, message) inside the repository, because
+                  this exact failure mode repeats every pass and an audit trail that is a million
+                  copies of one line is worse than the stderr it replaced.
+
+                  The recording itself is recovered too. A stage failure must not become a batch
+                  failure because the attempt to write it down also failed: that would turn one
+                  unresolved candidate into a stalled sweep.
+                */
                 System.err.println("identity resolution stage failed for candidate "
                                  + candidate.getLong("id") + ": " + failure.getMessage());
-                return Future.succeededFuture(candidate);
+                return decisions.recordStageFailure(candidate.getLong("id"),
+                            candidate.getInteger("revision"),
+                            PublicationPolicy.active().version(),
+                            "identity resolution: " + failure.getMessage())
+                    .otherwiseEmpty()
+                    .map(ignored -> candidate);
             });
     }
 
@@ -533,6 +612,15 @@ public class ManagerDiscoveryService {
         this.identityResolver = resolver;
         return this;
     }
+
+    /**
+     * What a profile's title says when nobody ever said one.
+     *
+     * <p>Not configurable, because it is not a preference: it is the one job title that is true of
+     * every manager on this site by construction, which is the whole reason it is safe to display
+     * for somebody whose actual title nobody has stated.
+     */
+    static final String TITLE_FALLBACK = "Manager";
 
     private CandidateIdentityResolver identityResolver;
 
@@ -948,13 +1036,31 @@ public class ManagerDiscoveryService {
 
         String name    = valueOf(fields, F_NAME);
         String company = valueOf(fields, F_COMPANY);
-        String title   = valueOf(fields, F_TITLE);
+        String stated  = valueOf(fields, F_TITLE);
         String country = valueOf(fields, F_COUNTRY);
         String state   = valueOf(fields, F_STATE);
 
+        /*
+          THE TITLE FALLBACK, and why it is applied here rather than defaulted in SQL.
+
+          CandidateDecisionEngine no longer blocks publication for want of a title: most ordinary
+          people's job titles are not written down anywhere this product may read, and that was the
+          commonest reason a genuine candidate sat in the queue for ever. TITLE_FALLBACK is true of
+          every manager on the site by construction and is the least specific thing that can be
+          said about one.
+
+          managers.title is TEXT NOT NULL, so there is no option to leave it empty and let a
+          renderer decide. It is therefore stored, and title_is_fallback (V133) is what keeps
+          "Manager" the placeholder distinguishable from "Manager" the statement. A column default
+          could not do this job: a default cannot know whether the value handed to it was stated or
+          invented.
+        */
+        boolean titleIsFallback = stated == null || stated.isBlank();
+        String title = titleIsFallback ? TITLE_FALLBACK : stated;
+
         return pool.withTransaction(conn ->
             managers.createPending(conn, name, company, title, "active", country, state,
-                                   null, null, null)
+                                   null, null, null, titleIsFallback)
                 .compose(managerRow -> {
                     long managerId = managerRow.getLong("id");
                     return candidates.markApproved(conn, id, revision, managerId, policy.version())
@@ -2176,26 +2282,81 @@ public class ManagerDiscoveryService {
             // Without both there is no employment to record, and inventing either is out.
             return Future.succeededFuture(false);
         }
+        /*
+          AN EMPLOYER THE PLATFORM DOES NOT HOLD REFUSES, RATHER THAN LOSING THE EMPLOYMENT.
+
+          The INSERT below selects FROM employer, so when the name matches no companies row the
+          CTE is empty, nothing is inserted, and this returned false. False is also what "already
+          on the record" returns, so the caller could not tell the two apart: the association
+          succeeded, reported nothing, and the employment the candidate described was gone.
+
+          That is the same defect the admin merge had, and it gets the same answer. The platform
+          has one company-creation path, companyRepo.findOrCreate, reached from the
+          manager-creation flows; inventing a company here would be a second source of truth and
+          would publish a company row nobody verified. So the admin is told which employer is
+          missing and what to do, and - because this runs inside adminAssociate's transaction -
+          nothing at all is changed.
+
+          Matched on lower(trim(name)), which is companies_name_ci's own key and UNIQUE, so there
+          is at most one candidate company and no ambiguity to resolve. No fuzzy matching.
+        */
         return conn.preparedQuery("""
-                WITH employer AS (
-                    SELECT id FROM companies
-                     WHERE lower(trim(name)) = lower(trim($2))
-                     LIMIT 1
-                )
-                INSERT INTO career_history
-                    (manager_id, company, company_id, title, period_known, state, source)
-                SELECT $1, $2, employer.id, $3, FALSE, 'accepted', 'research'
-                  FROM employer
-                 WHERE NOT EXISTS (
-                        SELECT 1 FROM career_history ch
-                         WHERE ch.manager_id = $1
-                           AND ch.company_id = employer.id
-                           AND ch.title_key = normalise_title($3)
-                           AND ch.state IN ('proposed','accepted','rejected','superseded'))
-                RETURNING id
+                SELECT c.id AS company_id,
+                       /*
+                         IS THERE ACTUALLY ANYTHING TO LOSE?
+
+                         The live manager's OWN RECORD asserts an employment - managers.company
+                         and managers.title - and that row is not going anywhere: association
+                         retires no manager, unlike a merge. So when the candidate describes the
+                         job the manager record already asserts, that employment is already on the
+                         record and nothing is at risk. Refusing then would block an ordinary
+                         association over an employment that was never in danger, which is what
+                         adminAssociates does: same name, same employer, same title.
+
+                         Compared on normalise_title and the same lower(trim()) key used
+                         everywhere else, so a difference in spacing or case is not read as a
+                         different job.
+                       */
+                       EXISTS (SELECT 1 FROM managers m
+                                WHERE m.id = $3
+                                  AND lower(btrim(coalesce(m.company,''))) = lower(btrim($1))
+                                  AND normalise_title(m.title) = normalise_title($2))
+                           AS already_on_the_record
+                  FROM (SELECT 1) one
+                  LEFT JOIN companies c ON lower(btrim(c.name)) = lower(btrim($1))
                 """)
-            .execute(Tuple.of(managerId, company, title))
-            .map(rs -> rs.iterator().hasNext());
+            .execute(Tuple.of(company, title, managerId))
+            .compose(found -> {
+                Row probe = found.iterator().next();
+                Long employer = probe.getLong("company_id");
+                if (employer == null) {
+                    if (Boolean.TRUE.equals(probe.getBoolean("already_on_the_record"))) {
+                        // Nothing to write and nothing lost: the manager record says it already.
+                        return Future.succeededFuture(false);
+                    }
+                    return Future.failedFuture(ServiceException.badRequest(
+                        "This association would lose an employment. The candidate records its "
+                      + "employer as \"" + company + "\", and there is no company by that name on "
+                      + "the platform, so that job cannot be written into the career history. Add "
+                      + "\"" + company + "\" as a company first, then associate again. Nothing "
+                      + "has been changed."));
+                }
+                long employerId = employer;
+                return conn.preparedQuery("""
+                        INSERT INTO career_history
+                            (manager_id, company, company_id, title, period_known, state, source)
+                        SELECT $1, $2, $4, $3, FALSE, 'accepted', 'research'
+                         WHERE NOT EXISTS (
+                                SELECT 1 FROM career_history ch
+                                 WHERE ch.manager_id = $1
+                                   AND ch.company_id = $4
+                                   AND ch.title_key = normalise_title($3)
+                                   AND ch.state IN ('proposed','accepted','rejected','superseded'))
+                        RETURNING id
+                        """)
+                    .execute(Tuple.of(managerId, company, title, employerId))
+                    .map(rs -> rs.iterator().hasNext());
+            });
     }
 
     /**
@@ -2371,13 +2532,31 @@ public class ManagerDiscoveryService {
 
         String name    = valueOf(fields, F_NAME);
         String company = valueOf(fields, F_COMPANY);
-        String title   = valueOf(fields, F_TITLE);
+        String stated  = valueOf(fields, F_TITLE);
         String country = valueOf(fields, F_COUNTRY);
         String state   = valueOf(fields, F_STATE);
 
+        /*
+          THE TITLE FALLBACK, and why it is applied here rather than defaulted in SQL.
+
+          CandidateDecisionEngine no longer blocks publication for want of a title: most ordinary
+          people's job titles are not written down anywhere this product may read, and that was the
+          commonest reason a genuine candidate sat in the queue for ever. TITLE_FALLBACK is true of
+          every manager on the site by construction and is the least specific thing that can be
+          said about one.
+
+          managers.title is TEXT NOT NULL, so there is no option to leave it empty and let a
+          renderer decide. It is therefore stored, and title_is_fallback (V133) is what keeps
+          "Manager" the placeholder distinguishable from "Manager" the statement. A column default
+          could not do this job: a default cannot know whether the value handed to it was stated or
+          invented.
+        */
+        boolean titleIsFallback = stated == null || stated.isBlank();
+        String title = titleIsFallback ? TITLE_FALLBACK : stated;
+
         return pool.withTransaction(conn ->
             managers.createPending(conn, name, company, title, "active", country, state,
-                                   null, null, null)
+                                   null, null, null, titleIsFallback)
                 .compose(managerRow -> {
                     long managerId = managerRow.getLong("id");
                     return candidates.markApproved(conn, id, revision, managerId, policy.version())

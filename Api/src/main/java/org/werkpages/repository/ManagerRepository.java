@@ -60,7 +60,36 @@ public class ManagerRepository {
             SELECT
                 m.id, m.name, m.company, m.title, m.image, m.overall_rating,
                 m.reviews_count, m.bio, m.status, m.approval_status,
-                m.category_averages, m.linkedin_url, m.company_logo_url,
+                m.category_averages, m.linkedin_url,
+                /*
+                  THE EMPLOYER OWNS ITS LOGO, and the manager row is only a fallback.
+
+                  A logo belongs to the company, not to each manager who works there, so
+                  managers.company_logo_url is a per-manager copy of somebody else's fact - and it
+                  diverged exactly as section 21 says such a copy will.
+
+                  TWO SHAPES OF THE SAME BUG, both reported from production:
+
+                    * a GUESSED snapshot outranking the truth. Logos used to be found by deriving
+                      a domain from the company name, and those URLs are still on rows:
+                      img.logo.dev/novascotiapower.com while the company resolves to nspower.ca.
+                      logoCandidates tries the stored URL FIRST, and logo.dev serves something for
+                      the guess, so the header drew a confident black mark for the wrong business
+                      while the company picker one line below drew the right one.
+                    * an EMPTY snapshot hiding a logo the company row was holding. c.logo_url was
+                      never selected here in any form, so the page fell to the letter tile - the
+                      honest answer to "we do not know who this is", which is why nobody suspected
+                      it. "It is literally happening everywhere", and it was.
+
+                  Re-picking the same company in the admin editor overwrote the snapshot and fixed
+                  it one row at a time, by hand. That is the manual labour this removes.
+
+                  THE ORDER IS THE WHOLE FIX. COALESCE the other way round prefers the snapshot
+                  and changes nothing; I recommended that order earlier and it was wrong. The
+                  fallback is kept because company_id is nullable - a pending or captured row may
+                  have no employer resolved yet, and for those the snapshot is all there is.
+                */
+                COALESCE(c.logo_url, m.company_logo_url) AS company_logo_url,
                 -- Where the manager works. country was selected and state/city were not, so an
                 -- edit could save them and nothing could ever show them back.
                 m.country, m.state, m.city,
@@ -235,7 +264,36 @@ public class ManagerRepository {
             SELECT
                 m.id, m.name, m.company, m.title, m.image, m.overall_rating,
                 m.reviews_count, m.bio, m.status, m.approval_status,
-                m.category_averages, m.linkedin_url, m.company_logo_url,
+                m.category_averages, m.linkedin_url,
+                /*
+                  THE EMPLOYER OWNS ITS LOGO, and the manager row is only a fallback.
+
+                  A logo belongs to the company, not to each manager who works there, so
+                  managers.company_logo_url is a per-manager copy of somebody else's fact - and it
+                  diverged exactly as section 21 says such a copy will.
+
+                  TWO SHAPES OF THE SAME BUG, both reported from production:
+
+                    * a GUESSED snapshot outranking the truth. Logos used to be found by deriving
+                      a domain from the company name, and those URLs are still on rows:
+                      img.logo.dev/novascotiapower.com while the company resolves to nspower.ca.
+                      logoCandidates tries the stored URL FIRST, and logo.dev serves something for
+                      the guess, so the header drew a confident black mark for the wrong business
+                      while the company picker one line below drew the right one.
+                    * an EMPTY snapshot hiding a logo the company row was holding. c.logo_url was
+                      never selected here in any form, so the page fell to the letter tile - the
+                      honest answer to "we do not know who this is", which is why nobody suspected
+                      it. "It is literally happening everywhere", and it was.
+
+                  Re-picking the same company in the admin editor overwrote the snapshot and fixed
+                  it one row at a time, by hand. That is the manual labour this removes.
+
+                  THE ORDER IS THE WHOLE FIX. COALESCE the other way round prefers the snapshot
+                  and changes nothing; I recommended that order earlier and it was wrong. The
+                  fallback is kept because company_id is nullable - a pending or captured row may
+                  have no employer resolved yet, and for those the snapshot is all there is.
+                */
+                COALESCE(c.logo_url, m.company_logo_url) AS company_logo_url,
                 m.country, m.state, m.city, m.location_source, m.created_at,
                 m.submitted_by, m.external_id, m.company_id, m.slug,
                 c.slug AS company_slug,
@@ -425,7 +483,7 @@ public class ManagerRepository {
                   AND m.company_id = ANY($4)
                   AND (m.approval_status IN ('approved','ghost')
                        OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $5))
-                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url
+                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url
                 """ + orderBy + " LIMIT $1 OFFSET $2")
             .execute(Tuple.of(limit, offset, searchPattern,
                               companyIds.toArray(new Long[0]), userId));
@@ -445,30 +503,30 @@ public class ManagerRepository {
 
         if (userId != null) {
             if (hasSearch && hasCompany) {
-                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.company ILIKE $4 AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $5)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.company ILIKE $4 AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $5)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, searchPattern, companyPattern, userId);
             } else if (hasSearch) {
-                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $4)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $4)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, searchPattern, userId);
             } else if (hasCompany) {
-                sql   = SELECT_BODY + "WHERE m.company ILIKE $3 AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $4)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE m.company ILIKE $3 AND (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $4)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, companyPattern, userId);
             } else {
-                sql   = SELECT_BODY + "WHERE (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $3)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE (m.approval_status IN ('approved','ghost') OR (m.approval_status = 'pending_approval' AND m.search_created_by_user_id = $3)) GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, userId);
             }
         } else {
             if (hasSearch && hasCompany) {
-                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.company ILIKE $4 AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.company ILIKE $4 AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, searchPattern, companyPattern);
             } else if (hasSearch) {
-                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE (m.name ILIKE $3 OR m.company ILIKE $3 OR m.title ILIKE $3) AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, searchPattern);
             } else if (hasCompany) {
-                sql   = SELECT_BODY + "WHERE m.company ILIKE $3 AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE m.company ILIKE $3 AND m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset, companyPattern);
             } else {
-                sql   = SELECT_BODY + "WHERE m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url " + orderBy + " LIMIT $1 OFFSET $2";
+                sql   = SELECT_BODY + "WHERE m.approval_status IN ('approved','ghost') GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url " + orderBy + " LIMIT $1 OFFSET $2";
                 tuple = Tuple.of(limit, offset);
             }
         }
@@ -535,14 +593,36 @@ public class ManagerRepository {
         String prefix    = query + "%";
         String wordStart = "% " + query + "%";
         return db.preparedQuery("""
-                SELECT company,
-                       MIN(company_logo_url) AS company_logo_url,
-                       bool_or(company ILIKE $1) AS starts_with
-                FROM managers
-                WHERE approval_status IN ('approved','ghost')
-                  AND (company ILIKE $1 OR company ILIKE $2)
-                GROUP BY company
-                ORDER BY starts_with DESC, company
+                SELECT m.company,
+                       /*
+                         THE EMPLOYER OWNS ITS LOGO, and here that matters twice over.
+
+                         This groups MANAGERS by employer name, so MIN(company_logo_url) picked an
+                         arbitrary one of however many snapshots the managers at that employer
+                         happened to carry - and before V134 cleared them, a single guessed URL
+                         could win the MIN and brand the whole company wrongly in the suggestions.
+
+                         Matched on the companies row for the employer, by foreign key first and
+                         then by exact case-insensitive name. The name match is safe because
+                         companies_name_ci is UNIQUE on lower(trim(name)), so it cannot pick the
+                         wrong row - and it is needed because a manager may carry the employer's
+                         name without a resolved company_id.
+                       */
+                       MIN(COALESCE(c.logo_url, byname.logo_url, m.company_logo_url))
+                           AS company_logo_url,
+                       MIN(COALESCE(c.domain, byname.domain))     AS company_domain,
+                       MIN(COALESCE(c.brandfetch_icon_url, byname.brandfetch_icon_url))
+                           AS company_brandfetch_icon_url,
+                       bool_or(m.company ILIKE $1) AS starts_with
+                FROM managers m
+                LEFT JOIN companies c ON c.id = m.company_id
+                LEFT JOIN companies byname
+                       ON m.company_id IS NULL
+                      AND LOWER(TRIM(byname.name)) = LOWER(TRIM(m.company))
+                WHERE m.approval_status IN ('approved','ghost')
+                  AND (m.company ILIKE $1 OR m.company ILIKE $2)
+                GROUP BY m.company
+                ORDER BY starts_with DESC, m.company
                 LIMIT 6
                 """)
             .execute(Tuple.of(prefix, wordStart));
@@ -550,13 +630,28 @@ public class ManagerRepository {
 
     public Future<RowSet<Row>> findSimilar(String nameLike, String companyLike) {
         return db.preparedQuery("""
-                SELECT id, name, company, title, overall_rating, company_logo_url, approval_status
-                FROM managers
-                WHERE approval_status IN ('approved', 'ghost')
-                  AND name ILIKE $1
+                SELECT m.id, m.name, m.company, m.title, m.overall_rating, m.approval_status,
+                       /*
+                         THE EMPLOYER OWNS ITS LOGO. Same rule as the profile projections: a logo
+                         belongs to the company, not to each manager who works there, so the
+                         companies row wins and the manager snapshot is only a fallback for a row
+                         with no employer resolved. Without this, a surface drew a letter tile
+                         while the company row held the answer - or, before V134 cleared them, a
+                         confidently wrong mark built from a guessed domain.
+
+                         The domain and Brandfetch icon travel with it, because the renderer
+                         resolves a logo from all three and a URL alone cannot fall through.
+                       */
+                       COALESCE(c.logo_url, m.company_logo_url) AS company_logo_url,
+                       c.domain              AS company_domain,
+                       c.brandfetch_icon_url AS company_brandfetch_icon_url
+                FROM managers m
+                LEFT JOIN companies c ON c.id = m.company_id
+                WHERE m.approval_status IN ('approved', 'ghost')
+                  AND m.name ILIKE $1
                 ORDER BY
-                  CASE WHEN company ILIKE $2 THEN 0 ELSE 1 END,
-                  name
+                  CASE WHEN m.company ILIKE $2 THEN 0 ELSE 1 END,
+                  m.name
                 LIMIT 5
                 """)
             .execute(Tuple.of(nameLike, companyLike));
@@ -566,7 +661,9 @@ public class ManagerRepository {
         return db.preparedQuery("""
                 SELECT m.id, m.name, m.company, m.company_id, m.title, m.image, m.overall_rating,
                        m.reviews_count, m.bio, m.status, m.approval_status, m.linkedin_url,
-                       m.company_logo_url, m.country, m.state, m.city, m.location_source, m.created_at,
+                       COALESCE(c.logo_url, byname.logo_url, m.company_logo_url)
+                           AS company_logo_url,
+                       m.country, m.state, m.city, m.location_source, m.created_at,
                        /*
                          The employer's resolved identity, so a pending card renders the same
                          logo the directory does.
@@ -601,7 +698,21 @@ public class ManagerRepository {
     public Future<RowSet<Row>> findGhostForAdmin(int limit, int offset) {
         return db.preparedQuery("""
                 SELECT m.id, m.name, m.company, m.title, m.image, m.overall_rating,
-                       m.reviews_count, m.created_at, m.company_logo_url, m.company_id,
+                       m.reviews_count, m.created_at, m.company_id,
+                       /*
+                         THE EMPLOYER OWNS ITS LOGO. Same rule as the profile projections: a logo
+                         belongs to the company, not to each manager who works there, so the
+                         companies row wins and the manager snapshot is only a fallback for a row
+                         with no employer resolved. Without this, a surface drew a letter tile
+                         while the company row held the answer - or, before V134 cleared them, a
+                         confidently wrong mark built from a guessed domain.
+
+                         The domain and Brandfetch icon travel with it, because the renderer
+                         resolves a logo from all three and a URL alone cannot fall through.
+                       */
+                       COALESCE(c.logo_url, m.company_logo_url) AS company_logo_url,
+                       c.domain              AS company_domain,
+                       c.brandfetch_icon_url AS company_brandfetch_icon_url,
                        -- WHERE THE MANAGER WORKS, which this query did not select at all.
                        --
                        -- REPORTED, 2026-11-26: every row in the admin Live Profiles tab read
@@ -641,6 +752,7 @@ public class ManagerRepository {
                        ar.duplicate_of  AS ar_duplicate_of,
                        ar.model         AS ar_model
                 FROM managers m
+                LEFT JOIN companies c ON c.id = m.company_id
                 LEFT JOIN company_locations loc ON loc.id = m.company_location_id
                 LEFT JOIN LATERAL (
                     SELECT verdict, confidence, corroboration, reason, gate_reason, corrections,
@@ -713,7 +825,9 @@ public class ManagerRepository {
                        b.slug          AS slug,
                        b.approval_status,
                        b.country, b.state, b.city,
-                       b.company_logo_url,
+                       COALESCE(bc.logo_url, b.company_logo_url) AS company_logo_url,
+                       bc.domain              AS company_domain,
+                       bc.brandfetch_icon_url AS company_brandfetch_icon_url,
                        COALESCE(b.reviews_count, 0) AS reviews_count,
                        b.overall_rating,
                        levenshtein(LOWER(a.name), LOWER(b.name)) AS name_distance
@@ -754,6 +868,7 @@ public class ManagerRepository {
                            )
                          )
                        )
+                  LEFT JOIN companies bc ON bc.id = b.company_id
                  WHERE a.id = ANY($1)
                    -- An employer neither row names is not a match on employer. Without this, two
                    -- rows with no company at all join on '' = '' and every nameless pending row
@@ -853,7 +968,21 @@ public class ManagerRepository {
                        -- THE COMPANY'S OWN IDENTITY, so the edit form can show its logo.
                        -- Only the NAME was selected, so re-opening an edit had nothing to render
                        -- but an initial, and a logo an admin had just changed was invisible here.
-                       m.company_id, m.company_logo_url,
+                       m.company_id,
+                       /*
+                         THE EMPLOYER OWNS ITS LOGO. Same rule as the profile projections: a logo
+                         belongs to the company, not to each manager who works there, so the
+                         companies row wins and the manager snapshot is only a fallback for a row
+                         with no employer resolved. Without this, a surface drew a letter tile
+                         while the company row held the answer - or, before V134 cleared them, a
+                         confidently wrong mark built from a guessed domain.
+
+                         The domain and Brandfetch icon travel with it, because the renderer
+                         resolves a logo from all three and a URL alone cannot fall through.
+                       */
+                       COALESCE(c.logo_url, m.company_logo_url) AS company_logo_url,
+                       c.domain              AS company_domain,
+                       c.brandfetch_icon_url AS company_brandfetch_icon_url,
                        u.username AS submitted_by_username,
                        (m.search_created_by_user_id IS NOT NULL OR m.submitted_by IS NULL) AS is_auto_created,
                        -- Where the manager works, so the queue can show it and an admin can fix it.
@@ -882,6 +1011,7 @@ public class ManagerRepository {
                        ar.duplicate_of AS ar_duplicate_of,
                        ar.model        AS ar_model
                 FROM managers m
+                LEFT JOIN companies c ON c.id = m.company_id
                 LEFT JOIN LATERAL (
                     SELECT verdict, confidence, reason, gate_reason, corrections, evidence,
                            duplicate_of, model
@@ -2019,7 +2149,7 @@ public class ManagerRepository {
                         )
                       )
                   AND m.approval_status IN ('approved', 'ghost', 'pending_approval')
-                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url
+                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url
                 ORDER BY (m.company ILIKE $2) DESC, m.reviews_count DESC, m.id ASC
                 LIMIT 5
                 """)
@@ -2099,7 +2229,7 @@ public class ManagerRepository {
                 WHERE m.name ILIKE $1
                   AND m.company ILIKE $2
                   AND m.approval_status IN ('approved', 'ghost')
-                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url
+                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url
                 ORDER BY m.reviews_count DESC, m.id ASC
                 LIMIT 5
                 """)
@@ -2361,15 +2491,36 @@ public class ManagerRepository {
     public Future<Row> createPending(SqlClient conn, String name, String company, String title,
                                       String status, String country, String state,
                                       String logoUrl, Long companyId, UUID submittedBy) {
+        return createPending(conn, name, company, title, status, country, state, logoUrl,
+                             companyId, submittedBy, false);
+    }
+
+    /**
+     * The same insert, saying whether the title is the displayed fallback rather than a statement.
+     *
+     * <p>Only the discovery pipeline passes true, and only when no title was ever stated:
+     * {@code managers.title} is NOT NULL, so the fallback has to be stored, and without
+     * {@code title_is_fallback} (V133) "Manager" the placeholder and "Manager" the statement are
+     * the same bytes. Every other caller gets false, because every other caller is writing a title
+     * somebody supplied.
+     *
+     * <p>A column default could not carry this: a default cannot know whether the value handed to
+     * it was stated or invented.
+     */
+    public Future<Row> createPending(SqlClient conn, String name, String company, String title,
+                                      String status, String country, String state,
+                                      String logoUrl, Long companyId, UUID submittedBy,
+                                      boolean titleIsFallback) {
         return generatePendingSlug(name).compose(slug ->
             conn.preparedQuery("""
                     INSERT INTO managers
                     (name, company, title, status, approval_status, country, state,
                      overall_rating, reviews_count, category_averages,
-                     company_logo_url, company_id, slug, submitted_by, created_at, updated_at)
+                     company_logo_url, company_id, slug, submitted_by, title_is_fallback,
+                     created_at, updated_at)
                     VALUES ($1,$2,$3,$4,'pending_approval',$5,$6,
                             0,0,'{}'::jsonb,
-                            $7,$8,$9,$10,now(),now())
+                            $7,$8,$9,$10,$11,now(),now())
                     RETURNING *
                     """)
                 // Null-safe: a captured partial search may carry no country (geolocation failed)
@@ -2380,7 +2531,8 @@ public class ManagerRepository {
                                   status,
                                   country != null ? country.trim() : "",
                                   state, logoUrl, companyId, slug)
-                             .addValue(submittedBy))
+                             .addValue(submittedBy)
+                             .addValue(titleIsFallback))
                 .map(rows -> rows.iterator().next()));
     }
 
@@ -3229,7 +3381,7 @@ public class ManagerRepository {
         if (ids == null || ids.isEmpty()) return db.preparedQuery("SELECT 1 WHERE false").execute();
         return db.preparedQuery(SELECT_BODY + """
                 WHERE m.id = ANY($1)
-                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url
+                GROUP BY m.id, c.slug, c.industry, c.domain, c.brandfetch_icon_url, c.logo_url
                 ORDER BY array_position($1, m.id)
                 """)
             .execute(Tuple.tuple().addArrayOfLong(ids.toArray(new Long[0])));

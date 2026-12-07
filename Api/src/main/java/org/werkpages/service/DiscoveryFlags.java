@@ -204,6 +204,21 @@ public final class DiscoveryFlags {
         return cents("DISCOVERY_MAX_CANDIDATES_PER_CALL", 12);
     }
 
+    /**
+     * How many PAID attempts one identity question gets before a person is asked.
+     *
+     * <p>Bounded because an unbounded retry of a question that keeps failing is a budget leak with
+     * extra steps: each attempt is separately reserved and, if dispatched, separately charged.
+     * Three is enough to ride out a provider blip and few enough that a systematically broken
+     * question costs little before it surfaces.
+     *
+     * <p>On reaching it the candidate goes to {@code needs_admin_review} - the existing visible
+     * state - rather than being retried quietly for ever or dropped quietly for ever.
+     */
+    public static int identityMaxAttempts() {
+        return cents("DISCOVERY_IDENTITY_MAX_ATTEMPTS", 3);
+    }
+
     // ── retention and lifecycle, in days ─────────────────────────────────────
 
     /** How long {@code search_observations.payload} is kept. A working buffer, not a search log. */

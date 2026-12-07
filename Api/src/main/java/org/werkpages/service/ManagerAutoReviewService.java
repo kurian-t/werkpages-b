@@ -250,10 +250,38 @@ public final class ManagerAutoReviewService {
                           the failure is recorded as a decision, because a path that spends money
                           and leaves no trace cannot be debugged six weeks later.
                         */
-                        .recover(err -> record(managerId, subject, ERROR, null,
-                                               String.valueOf(err.getMessage()), null, null, null, null)));
+                        .recover(err -> wasPaused(err)
+                            ? Future.succeededFuture(new JsonObject().put("skipped", "paused"))
+                            : record(managerId, subject, ERROR, null,
+                                     String.valueOf(err.getMessage()), null, null, null, null)));
             });
         });
+    }
+
+    /**
+     * Whether this failure is the operator's AI switch being off.
+     *
+     * <p><b>A pause must cost the queue nothing.</b> The switch is a spend control and has to be
+     * usable at will: off, on, and the queue is exactly as it was. Recording a pause as a verdict
+     * broke that, because {@code record} also stamps {@code auto_reviewed_at} and the sweep only
+     * ever selects {@code auto_reviewed_at IS NULL}. Every row a pass touched while paused left
+     * the queue permanently, unjudged, up to fifty per pass, and turning the switch back on did
+     * not bring them back.
+     *
+     * <p>{@code MeteredCall} already states the contract this restores: nothing was attempted,
+     * "which is what lets the switch going back on resume rather than retry". No request reached
+     * the provider and nothing was billed, so there is nothing to record and no reason to give up
+     * on the row.
+     *
+     * <p>The cause chain is walked because the refusal is raised inside a composed Future and an
+     * intermediate stage may wrap it.
+     */
+    private static boolean wasPaused(Throwable err) {
+        for (Throwable t = err; t != null; t = t.getCause()) {
+            if (t instanceof AnthropicClient.ProcessingPaused) return true;
+            if (t.getCause() == t) break;
+        }
+        return false;
     }
 
     /**

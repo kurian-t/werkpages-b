@@ -54,7 +54,8 @@ public class ManagerCandidateRepository {
             id, revision, fields, confidences, state, existing_manager_id, manager_id,
             policy_version, distinct_sessions, resolution_fingerprint,
             combined_into_candidate_id, split_from_candidate_id,
-            locked_by_user_id, locked_at, locked_action, expires_at, created_at, updated_at
+            locked_by_user_id, locked_at, locked_action, expires_at, created_at, updated_at,
+            identity_attempts, identity_attempts_for
             """;
 
     // ── creation and reading ─────────────────────────────────────────────────
@@ -196,7 +197,24 @@ public class ManagerCandidateRepository {
                                                   int limit) {
         return db.preparedQuery("""
                 SELECT m.id, m.name, m.company, m.title, m.company_id, m.approval_status,
-                       m.country, m.state, m.slug, m.reviews_count,
+                       /*
+                         m.city IS SELECTED BECAUSE CandidateIdentityResolver.offeredRows
+                         READS IT. It did not, and that accessor threw Vert.x's
+                         NoSuchElementException - "Column city does not exist", which is NOT
+                         PostgreSQL's 42703 and so looks nothing like the schema fault it
+                         resembles - for every candidate that had any live same-name manager.
+                         The throw landed before the metered call, resolveIdentity's recover
+                         turned it into one line of stderr, and the candidate carried forward
+                         unchanged: no fingerprint, so the same question failed again on the
+                         next pass, forever. Duplicate detection therefore never ran for
+                         anybody who already had a profile - the one population it is for.
+
+                         This is the same class of fault as the merged_into note below, in the
+                         same query, found the same way. Any column added to ManagerProfile
+                         must be added here: findLiveLookalikes is the sibling projection and
+                         already carries country, state and city together.
+                       */
+                       m.country, m.state, m.city, m.slug, m.reviews_count,
                        lower(regexp_replace(trim(m.name),    '\\s+', ' ', 'g')) AS n_name,
                        lower(regexp_replace(trim(m.company), '\\s+', ' ', 'g')) AS n_company
                   FROM managers m
@@ -340,6 +358,62 @@ public class ManagerCandidateRepository {
      *
      * @return the updated row, or null when the revision guard refused it
      */
+    /**
+     * Records that a paid identity attempt was DISPATCHED, and returns the new count.
+     *
+     * <h2>Retry eligibility, which is not a spending record</h2>
+     *
+     * <p>Every charge lives in {@code ai_budget_reservations} and nothing here releases, rewrites
+     * or contradicts one. A dispatched call that failed stays {@code settled} at the reserved
+     * maximum, because it cannot be known not to have been billed - and {@code abandoned} would
+     * not mean "no charge" either. This column answers a different question: may the same
+     * question be ASKED again, and how many times has it been paid for already.
+     *
+     * <p>Called only AFTER a call was dispatched, so a pause, a budget refusal or a duplicate in
+     * flight costs nothing and counts nothing. That is the same rule the auto-review pause fix
+     * restored: the AI switch is a spend control and has to be usable at will.
+     *
+     * <h2>Why the fingerprint is stored beside the count</h2>
+     *
+     * <p>The bound is per QUESTION. Storing which question the count belongs to makes a changed
+     * question restart it by construction rather than by a sweep remembering to clear it, and it
+     * cannot be read off {@code resolution_fingerprint}: that holds the last question ANSWERED, so
+     * it is null for a question that has only ever failed - precisely the case the bound is for.
+     *
+     * <p>No revision guard. This is not a decision about the candidate, it is a record that money
+     * was spent, and it must survive even when the verdict it was spent on is discarded as stale.
+     * It does not bump {@code revision}, so it invalidates nothing.
+     */
+    public Future<Integer> countDispatchedIdentityAttempt(long candidateId, String fingerprint) {
+        return db.preparedQuery("""
+                UPDATE manager_candidates
+                   SET identity_attempts = CASE
+                           WHEN identity_attempts_for IS NOT DISTINCT FROM $2
+                           THEN identity_attempts + 1 ELSE 1 END,
+                       identity_attempts_for = $2
+                 WHERE id = $1
+                RETURNING identity_attempts
+                """)
+            .execute(Tuple.of(candidateId, fingerprint))
+            .map(rs -> rs.iterator().hasNext()
+                ? rs.iterator().next().getInteger("identity_attempts") : 0);
+    }
+
+    /**
+     * How many paid attempts the CURRENT question has already had.
+     *
+     * <p>Read from the candidate row the caller already holds, so this costs nothing. Zero when
+     * the stored count belongs to a different question, which is what makes the bound per-question
+     * without a reset step.
+     */
+    public static int identityAttemptsFor(Row candidate, String fingerprint) {
+        if (candidate == null) return 0;
+        String countedFor = candidate.getString("identity_attempts_for");
+        if (countedFor == null || !countedFor.equals(fingerprint)) return 0;
+        Integer n = candidate.getInteger("identity_attempts");
+        return n == null ? 0 : n;
+    }
+
     public Future<Row> update(SqlConnection conn, long candidateId, int revision,
                               JsonObject fields, JsonObject confidences, String state,
                               String resolutionFingerprint) {

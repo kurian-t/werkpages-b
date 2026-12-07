@@ -105,7 +105,18 @@ public class CandidateIdentityResolver {
          * low identity: that would be indistinguishable from the model having looked and been
          * unconvinced.
          */
-        FAILED
+        FAILED,
+        /**
+         * This question has had its allowance of PAID attempts and goes to a person.
+         *
+         * <p>Distinct from {@link #FAILED}, which is one attempt that did not work and is still
+         * retryable, and from {@link #BUDGET_EXHAUSTED}, which is the day's cap and resolves
+         * itself tomorrow. This one does not resolve itself: the question will keep failing, so
+         * retrying it is spending money to learn nothing, and a person has to look.
+         *
+         * <p>No call is made, so nothing is reserved and nothing is charged.
+         */
+        ATTEMPTS_EXHAUSTED
     }
 
     /**
@@ -184,6 +195,36 @@ public class CandidateIdentityResolver {
                 "the question has not changed since it was last answered"));
         }
 
+        /*
+          RETRY ELIGIBILITY, DECIDED SEPARATELY FROM WHAT HAS BEEN CHARGED.
+
+          ai_budget_fingerprint is UNIQUE over reserved|dispatched|settled, so a dispatched call
+          that then failed holds its key for ever: MeteredCall settles it at the reserved maximum
+          because it cannot be known not to have been billed. That accounting is right and is left
+          exactly as it is - no charged reservation is released, and 'abandoned' would not mean "no
+          charge" either.
+
+          What was missing was any separate notion of whether the QUESTION may be asked again. One
+          transient provider failure stranded a candidate permanently, invisibly. So:
+
+            * the attempt ordinal goes into the RESERVATION key, making each retry its own ledger
+              row - every attempt separately reserved, separately settled, separately auditable,
+              and an identical attempt already in flight still refused as a duplicate;
+            * the ordinal is NOT in the candidate's resolution_fingerprint, which stays the pure
+              cache key for "has this question been answered";
+            * the count is bounded, because retrying a question that keeps failing is a budget leak
+              with extra steps;
+            * on exhaustion the candidate goes to a person, with no call made.
+        */
+        int alreadyAttempted = ManagerCandidateRepository.identityAttemptsFor(candidate,
+                                                                             fingerprint);
+        if (alreadyAttempted >= DiscoveryFlags.identityMaxAttempts()) {
+            return Future.succeededFuture(Resolution.of(Disposition.ATTEMPTS_EXHAUSTED,
+                "identity resolution failed " + alreadyAttempted + " times for this question, "
+              + "which is its allowance, so it needs a person rather than another paid attempt"));
+        }
+        int attempt = alreadyAttempted + 1;
+
         List<AnthropicClient.ManagerProfile> offered = offeredRows(input);
         AnthropicClient.IdentityQuestion question = new AnthropicClient.IdentityQuestion(
             reconciled.value(F_NAME), reconciled.value(F_COMPANY), reconciled.value(F_TITLE),
@@ -194,13 +235,27 @@ public class CandidateIdentityResolver {
 
         return MeteredCall.<AnthropicClient.IdentityVerdict>run(
                 budget, AiBudgetRepository.WS_NEW_CANDIDATES,
-                DiscoveryFlags.newCandidatesDailyCapCents(), reserved, fingerprint,
+                DiscoveryFlags.newCandidatesDailyCapCents(), reserved,
+                /*
+                  THE LEDGER KEY, which is the question AND which attempt at it. The candidate's
+                  own resolution_fingerprint - the cache key - deliberately does not carry the
+                  ordinal: one is "has this been answered", the other is "has this attempt been
+                  paid for", and conflating them is what stranded candidates.
+                */
+                fingerprint + "#a" + attempt,
                 AiBudgetRepository.OP_IDENTITY,
                 () -> anthropic.resolveIdentity(question),
                 verdict -> MeteredCall.actualCents(verdict.inputTokens(), verdict.outputTokens(),
                                                    MAX_SEARCHES))
             .compose(result -> {
                 if (!result.called()) {
+                    /*
+                      NOTHING LEFT, SO NOTHING COUNTED. A pause, the day's cap or a duplicate in
+                      flight all reserved nothing and charged nothing, so none of them is an
+                      attempt. The pause case is the one that matters: the switch is a spend
+                      control and must be usable at will, which means a pass taken while it is off
+                      costs the candidate none of its allowance.
+                    */
                     return Future.succeededFuture(Resolution.of(
                         MeteredCall.REFUSED_BUDGET.equals(result.refusal())
                             ? Disposition.BUDGET_EXHAUSTED
@@ -209,7 +264,10 @@ public class CandidateIdentityResolver {
                                 : Disposition.ALREADY_IN_FLIGHT,
                         "no call was made: " + result.refusal()));
                 }
-                return store(candidate, input, fingerprint, result.value());
+                // Dispatched, so it is an attempt whatever the answer turns out to be.
+                return candidates.countDispatchedIdentityAttempt(candidate.getLong("id"),
+                                                                 fingerprint)
+                    .compose(counted -> store(candidate, input, fingerprint, result.value()));
             })
             /*
               A FAILED CALL IS NOT A VERDICT. MeteredCall has already settled the money according
@@ -221,8 +279,20 @@ public class CandidateIdentityResolver {
             .recover(failure -> {
                 System.err.println("identity resolution failed for candidate "
                                  + candidate.getLong("id") + ": " + failure.getMessage());
-                return Future.succeededFuture(Resolution.of(Disposition.FAILED,
-                    "the call failed and nothing was stored: " + failure.getMessage()));
+                /*
+                  AND A FAILURE IS AN ATTEMPT. MeteredCall has already settled this reservation
+                  according to whether the request was dispatched, so if it reached the provider it
+                  is charged - and it is exactly that case this bound exists to stop repeating for
+                  ever. Counted here rather than up front, so the refusals above stay free.
+
+                  The counting is recovered too: failing to write the count must not escalate one
+                  failed call into a failed batch.
+                */
+                return candidates.countDispatchedIdentityAttempt(candidate.getLong("id"),
+                                                                 fingerprint)
+                    .otherwiseEmpty()
+                    .map(counted -> Resolution.of(Disposition.FAILED,
+                        "the call failed and nothing was stored: " + failure.getMessage()));
             });
     }
 

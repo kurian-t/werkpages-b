@@ -551,9 +551,37 @@ public final class CandidateDecisionEngine {
 
         // ── preconditions every policy shares ───────────────────────────────
 
+        /*
+          WHICH MISSING FIELDS BLOCK, AND WHICH ONE DOES NOT.
+
+          NAME, EMPLOYER AND COUNTRY BLOCK. Each is load-bearing for something other than
+          presentation: the name is who the profile is about, the employer is what every rating is
+          attributed through, and the country is what tells two namesakes apart and decides which
+          jurisdiction's rules a record about a named person sits under. None of the three can be
+          defaulted to anything true, and none may be filled in from a B2B snippet - a snippet may
+          CONFIRM a supplied fact and never supply one. So a candidate missing any of them stays
+          with an admin, however good its evidence is.
+
+          COUNTRY WAS NOT CHECKED HERE AT ALL and now is. It is required to add a manager through
+          every human path on the site, so a pipeline that could publish without one was holding
+          itself to a lower standard than the add form it feeds.
+
+          THE TITLE DOES NOT BLOCK. It used to, and that was the single commonest reason a
+          genuine candidate sat in the queue: most people's job titles are not written down
+          anywhere this product is allowed to read. "Manager" is true of every manager on the
+          site by construction and is the least specific thing that can be said, so publishing
+          with it costs nothing a title would have bought - while holding the profile costs the
+          person who searched for them the profile entirely.
+
+          It is STORED with title_is_fallback set (V133), because managers.title is NOT NULL and
+          so the fallback cannot be left empty for a renderer to fill. Without that flag
+          "Manager" the placeholder and "Manager" the statement are the same bytes, and the
+          distinction has to survive: a snippet has nothing to confirm about a fallback, and a
+          later correction to one is a FILL rather than a disagreement with a human.
+        */
         if (blank(input.reconciled().value(F_NAME))) unmet.add("no name");
-        if (blank(input.reconciled().value(F_TITLE))) unmet.add("no title");
         if (blank(input.reconciled().value(F_COMPANY))) unmet.add("no employer");
+        if (blank(input.reconciled().value(F_COUNTRY))) unmet.add("no country");
 
         // IDENTITY CONFIDENCE HIGH, and repetition is deliberately excluded from it.
         //
@@ -629,7 +657,26 @@ public final class CandidateDecisionEngine {
             unmet.add("intent confidence is " + input.confidences().intent().wireName()
                     + ": it is not established that somebody was genuinely looking this person up");
         }
-        if (!input.confidences().title().atLeastHigh()
+        /*
+          TITLE PLAUSIBILITY APPLIES TO A TITLE SOMEBODY STATED, and to nothing else.
+
+          This asks whether the claimed job is a believable one for this kind of organisation - a
+          "Chief Investment Officer" at a two-person cafe is the shape it catches. With NO title
+          stated there is no claim to find implausible, and the question is vacuous.
+
+          It nevertheless blocked, because an absent title scores LOW like any other unestablished
+          field, and LOW is not HIGH. Combined with the removal of the "no title" precondition
+          above, that left the fallback unreachable: the engine would stop blocking for want of a
+          title and then block for want of confidence in the title it did not have. Caught by
+          aMissingTitlePublishesWithTheMarkedFallback, which published nothing until this changed.
+
+          So it is asked only of a stated title. The fallback is not a claim about the
+          organisation, and holding it to a standard of plausibility would be assessing a word
+          this product chose itself.
+        */
+        boolean titleWasStated = !blank(input.reconciled().value(F_TITLE));
+        if (titleWasStated
+            && !input.confidences().title().atLeastHigh()
             && policy != PublicationPolicy.PLAUSIBILITY) {
             unmet.add("the title is not plausible for this kind of organisation at high confidence");
         }

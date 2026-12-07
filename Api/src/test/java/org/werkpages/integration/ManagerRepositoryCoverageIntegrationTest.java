@@ -895,6 +895,324 @@ class ManagerRepositoryCoverageIntegrationTest {
             .map(rs -> rs.iterator().next().getUUID("id")));
     }
 
+
+    // ── the company owns its logo, and the manager row is only a fallback ────
+
+    /**
+     * A STALE GUESSED LOGO ON THE MANAGER ROW DOES NOT BEAT THE COMPANY'S OWN.
+     *
+     * <h2>The production failure, from the row itself</h2>
+     *
+     * <pre>
+     * manager_snapshot : https://img.logo.dev/novascotiapower.com?...   &lt;- a GUESSED domain
+     * company_domain   : nspower.ca
+     * company_logo     : https://img.logo.dev/nspower.ca?...           &lt;- the right answer, unused
+     * </pre>
+     *
+     * <p>The profile header drew a confident black mark for the wrong business while the company
+     * picker one line below it drew the correct logo, on the same screen, for the same employer.
+     *
+     * <p>{@code logoCandidates} tries the STORED url first, ahead of the company's resolved
+     * identity - deliberately, so an explicitly chosen logo wins. But the stored value here was
+     * not chosen by anybody: it is a leftover from when logos were found by deriving a domain
+     * from the company name. {@code novascotiapower.com} is a guess, and it is the damaging kind,
+     * because logo.dev SERVES something for it. A missing logo is cosmetic; a confident wrong one
+     * is the data-integrity problem the guessing was removed to stop.
+     *
+     * <p>Re-picking the same company in the admin editor overwrote the snapshot and "fixed" it,
+     * one row at a time, by hand. That is the manual labour this removes.
+     *
+     * <h2>The fix, and why it is this way round</h2>
+     *
+     * <p>The companies row is the authority for a company's identity - a logo belongs to the
+     * employer, not to each manager who works there. So the projection prefers {@code c.logo_url}
+     * and falls back to the manager's snapshot only for a manager with no company resolved.
+     *
+     * <p>Note the COALESCE order is the whole fix: the other way round prefers the snapshot and
+     * changes nothing. I recommended the wrong order earlier in this work; the production row
+     * above is what caught it.
+     */
+    @Test
+    void theCompanysOwnLogoBeatsAGuessedSnapshotOnTheManagerRow() throws Exception {
+        long companyId = insertCompanyWithIdentity(
+            "Nova Scotia Power", "nspower.ca",
+            "https://img.logo.dev/nspower.ca?token=test&fallback=404");
+        long managerId = insertApprovedManager("Scott Nicholson", "Nova Scotia Power", "Manager");
+        await(pool.preparedQuery("""
+                UPDATE managers SET company_id = $1, company_logo_url = $2 WHERE id = $3
+                """).execute(Tuple.of(companyId,
+                    "https://img.logo.dev/novascotiapower.com?token=test&fallback=404",
+                    managerId)));
+
+        assertEquals("https://img.logo.dev/nspower.ca?token=test&fallback=404",
+            projectedLogoOf(managerId),
+            "the employer's own logo is what the profile shows, not a domain somebody's code "
+          + "guessed from the company name");
+    }
+
+    /**
+     * AND A MANAGER WITH NO SNAPSHOT AT ALL STILL GETS THE COMPANY'S LOGO.
+     *
+     * <p>The second shape of the same bug, and the one that looked like correct behaviour. The
+     * projection never selected {@code c.logo_url} in any form, so a manager whose snapshot was
+     * simply empty got nothing - and the page drew the letter tile, which is the honest answer to
+     * "we do not know who this is" and was therefore completely unsuspicious. The company row had
+     * known who it was all along.
+     *
+     * <p>Reported as "it is literally happening everywhere", with a salon showing a letter M.
+     */
+    @Test
+    void aManagerWithNoSnapshotStillGetsTheCompanysLogo() throws Exception {
+        long companyId = insertCompanyWithIdentity(
+            "Magnolia House Spa Salon Boutique", "magnoliahouse.example",
+            "https://img.logo.dev/magnoliahouse.example?token=test&fallback=404");
+        long managerId = insertApprovedManager(
+            "Kimberly Campbell", "Magnolia House Spa Salon Boutique", "Company Owner");
+        await(pool.preparedQuery(
+                "UPDATE managers SET company_id = $1, company_logo_url = NULL WHERE id = $2")
+            .execute(Tuple.of(companyId, managerId)));
+
+        assertEquals("https://img.logo.dev/magnoliahouse.example?token=test&fallback=404",
+            projectedLogoOf(managerId),
+            "an empty snapshot must not hide a logo the employer's own row is holding");
+    }
+
+    /**
+     * A MANAGER WITH NO COMPANY KEEPS WHATEVER ITS OWN ROW HOLDS.
+     *
+     * <p>The fallback that makes the change safe. {@code company_id} is nullable - a pending or
+     * captured row may have no employer resolved yet - and for those the snapshot is the only
+     * thing there is. Preferring the company unconditionally would have blanked them.
+     */
+    @Test
+    void aManagerWithNoCompanyKeepsItsOwnSnapshot() throws Exception {
+        long managerId = insertApprovedManager("Unlinked Person", "Somewhere Ltd", "Manager");
+        await(pool.preparedQuery("""
+                UPDATE managers SET company_id = NULL, company_logo_url = $1 WHERE id = $2
+                """).execute(Tuple.of("https://example.test/chosen.png", managerId)));
+
+        assertEquals("https://example.test/chosen.png", projectedLogoOf(managerId),
+            "with no employer resolved there is nothing better to prefer");
+    }
+
+
+    /**
+     * V134 CLEARS GUESSED SNAPSHOTS ON DEPLOY, AND NOTHING ELSE.
+     *
+     * <p>The projection change fixes every row whose company HAS a {@code logo_url}. This covers
+     * the rest: where the company's own logo is null, the manager snapshot is still the only
+     * candidate, and a guessed one would go on beating the correct resolved domain for ever.
+     *
+     * <p>Run against the real migration - the schema under test is built by Flyway from the same
+     * files production runs - so this asserts what the deploy will actually do, not a Java
+     * re-statement of it.
+     *
+     * <p>Four rows, one of each shape. Only the first may be touched:
+     *
+     * <ol>
+     *   <li>a logo.dev URL whose domain disagrees with the company's: PROVABLY built for a
+     *       different company, so it is cleared and backed up;</li>
+     *   <li>a logo.dev URL whose domain AGREES: nothing wrong with it;</li>
+     *   <li>an explicit pick that is not a logo.dev URL at all: somebody chose that image, and a
+     *       migration has no business overwriting a human's answer;</li>
+     *   <li>a company with no domain: nothing to compare against, so nothing is provable and
+     *       nothing is touched. Guessing here would be the same mistake again, backwards.</li>
+     * </ol>
+     */
+    @Test
+    void v134ClearsOnlyProvablyGuessedLogoSnapshots() throws Exception {
+        // Names unique to this test: companies_name_ci is UNIQUE on lower(trim(name)) and the
+        // class shares a database across tests.
+        long nsp     = insertCompanyWithIdentity("V134 Power Utility", "v134power.ca", null);
+        long agrees  = insertCompanyWithIdentity("V134 Acme Logistics", "v134acme.example", null);
+        long picked  = insertCompanyWithIdentity("V134 Chosen Co", "v134chosen.example", null);
+        long noDomain = await(pool.preparedQuery(
+                "INSERT INTO companies (name, slug, status) VALUES ($1,$2,'ghost') RETURNING id")
+            .execute(Tuple.of("V134 No Domain Ltd", "v134-no-domain-ltd"))
+            .map(rs -> rs.iterator().next().getLong("id")));
+
+        long guessed   = linkManagerLogo("Guessed Case",  nsp,
+            "https://img.logo.dev/v134guessed.com?token=t&fallback=404");
+        long matching  = linkManagerLogo("Matching Case", agrees,
+            "https://img.logo.dev/v134acme.example?token=t&fallback=404");
+        long explicit  = linkManagerLogo("Explicit Case", picked,
+            "https://cdn.example/uploaded-by-an-admin.png");
+        long unprovable = linkManagerLogo("No Domain Case", noDomain,
+            "https://img.logo.dev/v134nodomain.com?token=t&fallback=404");
+
+        runV134Repair();
+
+        assertNull(storedSnapshotOf(guessed),
+            "a logo.dev URL built from a domain the company does not have was built for a "
+          + "different company, and logo.dev serving an image for it is exactly why nobody "
+          + "noticed");
+        assertEquals("https://img.logo.dev/v134acme.example?token=t&fallback=404",
+            storedSnapshotOf(matching), "a snapshot that agrees with the company is not stale");
+        assertEquals("https://cdn.example/uploaded-by-an-admin.png", storedSnapshotOf(explicit),
+            "an explicit pick is somebody's answer and is not a migration's to overwrite");
+        assertEquals("https://img.logo.dev/v134nodomain.com?token=t&fallback=404",
+            storedSnapshotOf(unprovable),
+            "with no company domain there is nothing to compare against, so nothing is provable "
+          + "and nothing is touched");
+
+        // REVERSIBLE: exactly what was cleared, and why, is on the record.
+        Row backup = await(pool.preparedQuery("""
+                SELECT manager_id, old_logo_url, guessed_domain, company_domain
+                  FROM managers_logo_snapshot_backup
+                """).execute().map(rs -> rs.iterator().next()));
+        assertEquals(guessed, (long) backup.getLong("manager_id"), "one row backed up, the one cleared");
+        assertEquals("v134guessed.com", backup.getString("guessed_domain"));
+        assertEquals("v134power.ca", backup.getString("company_domain"));
+    }
+
+    /** The repair exactly as V134 runs it, read from the migration file itself. */
+    private void runV134Repair() throws Exception {
+        String sql = java.nio.file.Files.readString(java.nio.file.Paths.get(
+            "src/main/resources/db/migrations/V134__clear_guessed_manager_logo_snapshots.sql"));
+        // The table already exists from the Flyway run; re-running the statements is idempotent.
+        for (String statement : sql.split(";\n")) {
+            String s = statement.strip();
+            if (s.isEmpty() || s.startsWith("--")) continue;
+            await(pool.query(s).execute());
+        }
+    }
+
+    private long linkManagerLogo(String name, long companyId, String logoUrl) throws Exception {
+        long id = insertApprovedManager(name, "Irrelevant", "Manager");
+        await(pool.preparedQuery(
+                "UPDATE managers SET company_id = $1, company_logo_url = $2 WHERE id = $3")
+            .execute(Tuple.of(companyId, logoUrl, id)));
+        return id;
+    }
+
+    private String storedSnapshotOf(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT company_logo_url FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getString("company_logo_url")));
+    }
+
+
+    /**
+     * EVERY SURFACE THAT DRAWS A MANAGER DRAWS THE EMPLOYER'S LOGO.
+     *
+     * <p>The profile page and the directory were fixed first, and that left six projections
+     * selecting straight from {@code managers} with no {@code companies} join at all. On those,
+     * a manager whose own snapshot was empty drew a letter tile while the company row held the
+     * answer - and before V134 cleared them, a guessed snapshot drew a confidently wrong mark.
+     *
+     * <p>One fixture, every surface, asserted together on purpose: this was fixed twice already in
+     * two places, and a per-method test would let the seventh surface be added without one. The
+     * rule is the same everywhere - the companies row wins, the manager snapshot is a fallback for
+     * a row with no employer resolved.
+     *
+     * <p>{@code findPendingByUser} and {@code findCompaniesByQuery} additionally resolve the
+     * employer BY NAME when no {@code company_id} is set, which is safe because
+     * {@code companies_name_ci} is UNIQUE on {@code lower(trim(name))}. That case is covered too,
+     * because a pending row linked to a half-typed company is exactly where it bites.
+     */
+    @Test
+    void everyManagerSurfaceDrawsTheEmployersLogo() throws Exception {
+        final String LOGO = "https://img.logo.dev/sixsurfaces.example?token=t&fallback=404";
+        long companyId = insertCompanyWithIdentity(
+            "Six Surfaces Ltd", "sixsurfaces.example", LOGO);
+
+        // Every manager below has NO snapshot of its own. The company row has the answer.
+        long approved = insertApprovedManager("Sasha Approved", "Six Surfaces Ltd", "Manager");
+        long ghost    = insertGhostManager("Sasha Ghosted", "Six Surfaces Ltd", "Manager");
+        UUID submitter = insertUserForLogoTest();
+        long pending  = insertPendingManager("Sasha Pending", "Six Surfaces Ltd", "Manager",
+                                             submitter);
+        for (long id : new long[] { approved, ghost, pending }) {
+            await(pool.preparedQuery(
+                    "UPDATE managers SET company_id = $1, company_logo_url = NULL WHERE id = $2")
+                .execute(Tuple.of(companyId, id)));
+        }
+
+        assertEquals(LOGO, firstLogo(managerRepo.findSimilar("Sasha Approved%", "Six%")),
+            "findSimilar - the duplicate check on the add-manager form");
+        assertEquals(LOGO, firstLogo(managerRepo.findPendingByUser(submitter)),
+            "findPendingByUser - somebody's own submissions");
+        assertEquals(LOGO, firstLogo(managerRepo.findGhostForAdmin(20, 0)),
+            "findGhostForAdmin - the admin live-profiles tab");
+        assertEquals(LOGO, firstLogo(managerRepo.findPendingForAdmin(20, 0)),
+            "findPendingForAdmin - the admin review queue");
+        assertEquals(LOGO, firstLogo(managerRepo.findCompaniesByQuery("Six Surfaces")),
+            "findCompaniesByQuery - the company suggestions");
+
+        /*
+          findLiveLookalikes needs a PAIR within edit distance 2 at the same employer: a pending
+          row whose lookalike is the live profile it may duplicate. The logo asserted is the LIVE
+          one, because that is the row the admin is shown as the possible duplicate.
+        */
+        long livePair = insertApprovedManager("Jordan Nicolson", "Six Surfaces Ltd", "Manager");
+        long pendingPair = insertPendingManager("Jordan Nicholson", "Six Surfaces Ltd", "Manager",
+                                                submitter);
+        for (long id : new long[] { livePair, pendingPair }) {
+            await(pool.preparedQuery(
+                    "UPDATE managers SET company_id = $1, company_logo_url = NULL WHERE id = $2")
+                .execute(Tuple.of(companyId, id)));
+        }
+        assertEquals(LOGO, firstLogo(managerRepo.findLiveLookalikes(List.of(pendingPair))),
+            "findLiveLookalikes - the duplicate suggestion in the admin queue");
+    }
+
+    /**
+     * And a manager with no employer resolved keeps its own, on every one of them.
+     *
+     * <p>The fallback that makes the change safe: {@code company_id} is nullable, and for a
+     * captured or half-finished row the snapshot is the only thing there is. Preferring the
+     * company unconditionally would have blanked exactly the rows with the least information.
+     */
+    @Test
+    void aManagerWithNoEmployerKeepsItsOwnLogoOnEverySurface() throws Exception {
+        final String OWN = "https://cdn.example/its-own-mark.png";
+        long id = insertApprovedManager("Unlinked Sasha", "Nowhere Resolved Ltd", "Manager");
+        await(pool.preparedQuery(
+                "UPDATE managers SET company_id = NULL, company_logo_url = $1 WHERE id = $2")
+            .execute(Tuple.of(OWN, id)));
+
+        assertEquals(OWN, firstLogo(managerRepo.findSimilar("Unlinked Sasha%", "Nowhere%")),
+            "with no employer resolved there is nothing better to prefer");
+        assertEquals(OWN, firstLogo(managerRepo.findCompaniesByQuery("Nowhere Resolved")),
+            "and the company suggestions fall back to it too");
+    }
+
+    /** The first non-null company logo a result set carries. */
+    private String firstLogo(Future<RowSet<Row>> query) throws Exception {
+        return await(query.map(rs -> {
+            for (Row r : rs) {
+                String logo = r.getString("company_logo_url");
+                if (logo != null && !logo.isBlank()) return logo;
+            }
+            return null;
+        }));
+    }
+
+    private UUID insertUserForLogoTest() throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO users (auth0_id, username) VALUES ($1,$2) RETURNING id")
+            .execute(Tuple.of("auth0|logo-" + UUID.randomUUID(),
+                              "logo" + Math.abs(UUID.randomUUID().hashCode())))
+            .map(rs -> rs.iterator().next().getUUID("id")));
+    }
+
+    /** What the profile page would draw for this manager. */
+    private String projectedLogoOf(long managerId) throws Exception {
+        return await(managerRepo.findByIdsOrdered(java.util.List.of(managerId))
+            .map(rs -> rs.iterator().next().getString("company_logo_url")));
+    }
+
+    private long insertCompanyWithIdentity(String name, String domain, String logoUrl)
+            throws Exception {
+        return await(pool.preparedQuery("""
+                INSERT INTO companies (name, slug, status, domain, logo_url)
+                VALUES ($1, $2, 'ghost', $3, $4) RETURNING id
+                """)
+            .execute(Tuple.of(name, name.toLowerCase().replace(' ', '-'), domain, logoUrl))
+            .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
     private long insertApprovedManager(String name, String company, String title) throws Exception {
         return await(pool.preparedQuery(
             "INSERT INTO managers(name,company,title,status,approval_status,overall_rating,reviews_count,category_averages) " +

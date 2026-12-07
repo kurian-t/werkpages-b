@@ -1229,7 +1229,7 @@ public final class ModerationService {
     private Future<JsonArray> heldRatingsImpl(int limit, int offset, Long managerId) {
         return db.preparedQuery("""
                 SELECT r.id, r.created_at, r.manager_id, r.manager_title, r.manager_company,
-                       r.overall_rating, r.role_basis,
+                       r.overall_rating, r.role_basis, r.origin,
                        m.name AS manager_name, m.slug AS manager_slug,
                        rc.id  AS claim_id, rc.resolution,
                        ch.id  AS role_id, ch.state AS role_state, ch.title AS role_title,
@@ -1340,6 +1340,16 @@ public final class ModerationService {
             .put("actionToRelease", action)
             // The database's own answer, so a moderator is never promised a release the predicate
             // would refuse.
+            /*
+              A PLATFORM EXAMPLE IS NOT SOMEBODY'S OPINION, and the queue must say so.
+
+              Seeded demonstration tiles reach this queue held, exactly like a real rating, and
+              looked identical to one. An admin published one, watched "Opinions Shared" not move,
+              and reasonably concluded the counter was broken - it was not: ReviewSql.genuine
+              excludes examples from every figure by design, so approving one can never change a
+              number. The time went on proving the statistic right rather than on moderation.
+            */
+            .put("isExample", "platform_example".equals(r.getString("origin")))
             .put("wouldPublishNow", r.getBoolean("would_publish"));
     }
 

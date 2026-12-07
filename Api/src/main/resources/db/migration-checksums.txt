@@ -161,3 +161,7 @@ V127__superseded_roles_accept_new_ratings.sql  -871502956
 V128__researched_employment_is_not_history_yet.sql  819699301
 V129__employment_date_precision.sql  -177285164
 V130__ai_processing_toggle.sql  -1260597026
+V131__career_history_source_ref.sql  2113488490
+V132__identity_resolution_attempts.sql  737545433
+V133__manager_title_fallback.sql  -179378086
+V134__clear_guessed_manager_logo_snapshots.sql  919234879

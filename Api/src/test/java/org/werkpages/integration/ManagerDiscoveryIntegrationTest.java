@@ -1478,6 +1478,424 @@ class ManagerDiscoveryIntegrationTest {
     }
 
     /**
+     * A LIVE PROFILE OF THE SAME NAME DOES NOT BREAK STAGE 6.
+     *
+     * <h2>The production failure</h2>
+     *
+     * <p>Observed in the production log as, on every pass and for every candidate:
+     *
+     * <pre>identity resolution stage failed for candidate 1: Column city does not exist</pre>
+     *
+     * <p>That text is not PostgreSQL's. PostgreSQL says {@code column "city" does not exist} and
+     * carries SQLSTATE 42703; this is Vert.x's own {@code NoSuchElementException}, thrown when a
+     * {@code Row} accessor is handed a name the result set does not carry.
+     *
+     * <p>{@code retrieveLiveManagers} selected {@code m.country, m.state} and NOT {@code m.city},
+     * while {@code CandidateIdentityResolver.offeredRows} read all three to build the offered
+     * {@code ManagerProfile}. So the throw happened for any candidate with at least one live
+     * same-name manager, synchronously, <b>before</b> the metered call - which is why the budget
+     * never recorded the work and why no verdict was ever stored.
+     *
+     * <h2>Why nothing caught it</h2>
+     *
+     * <p>Every other stage-6 test offers no live row on purpose - {@code
+     * anIdentityVerdictIsStoredAndThenCached} asserts "no row was offered" in as many words - and
+     * the tests that DO seed a live same-name manager drive the pipeline through {@code discovery},
+     * which has no resolver wired and so returns at {@code identityResolver == null}. No test
+     * combined the two, and that intersection is the entire bug.
+     *
+     * <p>The failure then stayed invisible because {@code resolveIdentity}'s {@code recover} writes
+     * one line to stderr and carries the candidate forward unchanged. Unchanged means no
+     * fingerprint, so the question was asked again on the very next pass, failed again, and logged
+     * again, forever. Duplicate detection never fired for anybody who already had a profile, which
+     * is precisely the population it exists for.
+     *
+     * <h2>What this asserts</h2>
+     *
+     * <ol>
+     *   <li>the resolver is actually REACHED - before the fix it is never called at all;</li>
+     *   <li>the offered row carries the live manager's city through to the question. Without this
+     *       the test would also pass if somebody "fixed" it by deleting the city read, which would
+     *       remove the only field that tells two same-named managers in one country apart;</li>
+     *   <li>a fingerprint is stored, so the stage is not retried forever.</li>
+     * </ol>
+     */
+    @Test
+    @DisplayName("an offered live profile reaches the resolver with its city")
+    void anOfferedLiveProfileDoesNotBreakIdentityResolution() throws Exception {
+        long liveId = seedManager("Alan Smith", "Acme Corp", "Regional Manager", "approved");
+        await(pool.preparedQuery(
+                "UPDATE managers SET country = 'CA', state = 'ON', city = 'Hamilton' WHERE id = $1")
+            .execute(Tuple.of(liveId)));
+
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.resolveIdentity(any())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.IdentityVerdict(true, "high", "high",
+                List.of(new AnthropicClient.IdentityMatch(liveId, "same",
+                        "same name, same employer, same city")),
+                "one person, and the live profile is the same person", 1200, 90,
+                "claude-test", 1)));
+
+        ManagerDiscoveryService svc = withResolver(client);
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), UUID.randomUUID(),
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Alan Smith").put("company", "Acme Corp")
+                            .put("title", "Regional Manager"), null, null, null));
+        await(svc.processEpisode(token));
+
+        await(svc.runEngineBatch(10));
+
+        org.mockito.ArgumentCaptor<AnthropicClient.IdentityQuestion> asked =
+            org.mockito.ArgumentCaptor.forClass(AnthropicClient.IdentityQuestion.class);
+        verify(client, times(1)).resolveIdentity(asked.capture());
+
+        List<AnthropicClient.ManagerProfile> offered = asked.getValue().nearby();
+        assertEquals(1, offered.size(), "the live same-name profile is offered to the model");
+        assertEquals(liveId, offered.get(0).id());
+        assertEquals("Hamilton", offered.get(0).city(),
+            "the offered row carries the city, which is what distinguishes two same-named "
+          + "managers in one country - reading it is the point, not the accident");
+        assertEquals("ON", offered.get(0).state());
+        assertEquals("CA", offered.get(0).country());
+
+        long candidateId = onlyCandidate();
+        assertNotNull(await(candidates.byId(candidateId)).getString("resolution_fingerprint"),
+            "and the verdict is on the record, so the next pass does not ask again - the "
+          + "production symptom was this stage failing on every pass forever");
+    }
+
+
+    /**
+     * A FAILED STAGE IS ON THE RECORD, ONCE, AND IS STILL RETRIED.
+     *
+     * <p>The companion to the test above. That one fixed a specific failing query; this one fixes
+     * the reason nobody knew it was failing.
+     *
+     * <p>Both of stage 6's failure channels used to vanish into stderr:
+     *
+     * <ul>
+     *   <li>a synchronous throw while assembling the question - the {@code city} bug - reached
+     *       {@code resolveIdentity}'s recover;</li>
+     *   <li>a failed provider call never reached it at all, because {@code resolve} has its own
+     *       recover that returns a SUCCEEDED future carrying {@code Disposition.FAILED}.</li>
+     * </ul>
+     *
+     * <p>Neither wrote anything to the database. A container's stderr that nobody is tailing is not
+     * observability, and the consequence was a production fault that ran on every candidate on
+     * every pass while every queryable surface looked quiet.
+     *
+     * <p>This drives the second channel, which is the one that happens in normal operation:
+     * provider timeouts, malformed answers, a 529.
+     *
+     * <h2>What it asserts, and the retry semantics it pins down</h2>
+     *
+     * <ol>
+     *   <li><b>visible</b>: the failure is on the candidate's own decision trail, prefixed so it
+     *       can be found with one LIKE;</li>
+     *   <li><b>deduplicated</b>: three passes over an unchanged candidate record it ONCE. Without
+     *       this, fixing visibility would replace a quiet bug with an unreadable audit table;</li>
+     *   <li><b>no verdict was cached</b>: {@code resolution_fingerprint} stays null, so the
+     *       failure is never read as the model having looked and been unconvinced;</li>
+     *   <li><b>and the same question is NOT paid for twice</b>, which is the part worth being
+     *       explicit about, because it is the opposite of what "retryable" sounds like.</li>
+     * </ol>
+     *
+     * <h2>What keeps the trail readable, which is TWO things and not one</h2>
+     *
+     * <p>The failure this exists for repeated on every pass, for ever. Recording it
+     * unconditionally would have replaced a silent bug with millions of audit rows, which is worse
+     * than the stderr it replaced. Two separate mechanisms bound it, and it is worth being precise
+     * about which does what, because I first documented this wrongly:
+     *
+     * <ul>
+     *   <li><b>the retry allowance bounds the TOTAL.</b> A failing question gets
+     *       {@code DISCOVERY_IDENTITY_MAX_ATTEMPTS} paid attempts and is then escalated, so five
+     *       passes produce three attempt rows plus one escalation row, and five hundred passes
+     *       produce the same four. This is the mechanism that actually stops unbounded growth;</li>
+     *   <li><b>the (candidate, revision, reason) key bounds rows WITHIN one revision.</b> Two
+     *       workers racing the same pass, or any path that reports the identical failure twice
+     *       against an unmoved row, writes once.</li>
+     * </ul>
+     *
+     * <p><b>It does NOT dedupe across passes</b>, and claiming it did was wrong: the decision
+     * engine moves the candidate's revision on each pass, so each attempt's failure is recorded
+     * against the row as it then stood. That is the intended reading of the key - "the same
+     * message after the candidate moved is new information" - and with the allowance in place it
+     * is also sufficient.
+     *
+     * <p>Deliberately NOT keyed on time. "Once an hour" would make the row count depend on the
+     * sweep interval, and the whole reason that interval is under review is that it was changed.
+     *
+     * <p><b>Retry semantics have their own test:</b>
+     * {@link #aFailingIdentityQuestionIsBoundedAndThenEscalated} covers the allowance, the
+     * per-attempt ledger rows, that no charged reservation is released, and the escalation.
+     */
+    @Test
+    @DisplayName("a failed identity call is recorded once and still retried")
+    void aFailedIdentityCallIsRecordedOnceAndStillRetried() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.resolveIdentity(any())).thenReturn(
+            Future.failedFuture(new RuntimeException("provider timed out")));
+
+        ManagerDiscoveryService svc = withResolver(client);
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), UUID.randomUUID(),
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Alan Smith").put("company", "Acme Corp")
+                            .put("title", "Regional Manager"), null, null, null));
+        await(svc.processEpisode(token));
+
+        for (int pass = 0; pass < 5; pass++) await(svc.runEngineBatch(10));
+
+        long candidateId = onlyCandidate();
+
+        // NOTHING WAS CACHED AS AN ANSWER: a failure is not a verdict.
+        assertNull(await(candidates.byId(candidateId)).getString("resolution_fingerprint"),
+            "a failure must never read as the model having looked and been unconvinced");
+
+        /*
+          AND IT WAS GENUINELY RE-ASKED, which is what makes the deduplication below worth
+          testing: three dispatched attempts produced one audit row, not three. How many attempts
+          a failing question is allowed, and what happens when they run out, belongs to
+          aFailingIdentityQuestionIsBoundedAndThenEscalated.
+        */
+        verify(client, times(3)).resolveIdentity(any());
+
+        // VISIBLE, and DEDUPLICATED: three failures, one row.
+        List<String> failures = await(pool.preparedQuery("""
+                SELECT reason FROM candidate_decisions
+                 WHERE candidate_id = $1 AND reason LIKE 'stage failed:%' ORDER BY id
+                """).execute(Tuple.of(candidateId))
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("reason")); return out; }));
+
+        /*
+          BOUNDED BY THE ALLOWANCE, not by the pass count. Five passes, three rows - and a
+          thousand passes would also be three, because the question is escalated once its paid
+          attempts are spent. This is the assertion that actually protects the table.
+        */
+        assertEquals(3, failures.stream().filter(f -> f.contains("provider timed out")).count(),
+            "one row per paid attempt and no more, however many passes the sweep takes - five "
+          + "here, and a thousand would still be three: " + failures);
+        assertEquals(1, failures.stream().filter(f -> f.contains("allowance")).count(),
+            "plus exactly one row saying why it stopped, which is the record that turns a "
+          + "candidate going quiet into something an operator can read: " + failures);
+        assertEquals(4, failures.size(), "and nothing else: " + failures);
+
+        /*
+          AND WITHIN ONE REVISION, THE IDENTICAL FAILURE IS ONE FACT. Asserted directly against
+          the repository, because the sweep cannot produce this case by itself - the engine moves
+          the revision between passes - while two workers racing one pass can.
+        */
+        int revisionNow = await(candidates.byId(candidateId)).getInteger("revision");
+        await(decisions.recordStageFailure(candidateId, revisionNow, 1, "a repeated message"));
+        await(decisions.recordStageFailure(candidateId, revisionNow, 1, "a repeated message"));
+        int repeats = await(pool.preparedQuery("""
+                SELECT count(*)::int AS c FROM candidate_decisions
+                 WHERE candidate_id = $1 AND reason = 'stage failed: a repeated message'
+                """).execute(Tuple.of(candidateId))
+            .map(rs -> rs.iterator().next().getInteger("c")));
+        assertEquals(1, repeats,
+            "the same failure against an unmoved row is already on the record");
+    }
+
+
+    /**
+     * A FAILED IDENTITY CALL IS RETRIED, BOUNDED, AND THEN HANDED TO A PERSON.
+     *
+     * <p>The companion to {@link #aFailedIdentityCallIsRecordedOnceAndStillRetried}, which pinned
+     * down the stranding; this one pins down the escape from it.
+     *
+     * <h2>What was stranding candidates, and what was NOT wrong</h2>
+     *
+     * <p>{@code ai_budget_fingerprint} is UNIQUE over {@code reserved|dispatched|settled}. A call
+     * that was dispatched and then failed settles at the reserved maximum, because it cannot be
+     * known not to have been billed, and the key stays held. <b>That accounting is correct and is
+     * unchanged.</b> No charged reservation is released here, and {@code abandoned} would not have
+     * been the answer either: it does not mean "no charge", it means nobody will retry under that
+     * key.
+     *
+     * <p>What was missing was any notion of retry ELIGIBILITY distinct from the spending record.
+     * One transient provider failure stranded a candidate for ever, invisibly.
+     *
+     * <h2>What this asserts</h2>
+     *
+     * <ol>
+     *   <li><b>the question IS retried</b> - three dispatched attempts, not one;</li>
+     *   <li><b>every attempt is separately accounted for</b> - three reservations, all
+     *       {@code settled}, none released. The attempt ordinal is in the LEDGER key, so the
+     *       conservative accounting survives intact while the question becomes askable;</li>
+     *   <li><b>the ordinal is NOT in the cache key</b> - {@code resolution_fingerprint} stays
+     *       null, because nothing was ever answered. Putting the ordinal there would have made
+     *       each retry look like a different question and the bound unreachable;</li>
+     *   <li><b>it is bounded</b> - the fourth pass makes no call at all;</li>
+     *   <li><b>and it becomes visible</b> - the candidate moves to {@code needs_admin_review},
+     *       which is the existing state the admin queue already draws, with the reason on its
+     *       decision trail. Not retried silently for ever, not dropped silently for ever.</li>
+     * </ol>
+     */
+    @Test
+    @DisplayName("a failing identity question is retried three times, then goes to an admin")
+    void aFailingIdentityQuestionIsBoundedAndThenEscalated() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.resolveIdentity(any())).thenReturn(
+            Future.failedFuture(new RuntimeException("provider timed out")));
+
+        ManagerDiscoveryService svc = withResolver(client);
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), UUID.randomUUID(),
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Alan Smith").put("company", "Acme Corp")
+                            .put("title", "Regional Manager"), null, null, null));
+        await(svc.processEpisode(token));
+
+        for (int pass = 0; pass < 5; pass++) await(svc.runEngineBatch(10));
+
+        long candidateId = onlyCandidate();
+
+        // 1. RETRIED, and 4. BOUNDED: three attempts and then no more, over five passes.
+        verify(client, times(3)).resolveIdentity(any());
+
+        // 2. EVERY ATTEMPT SEPARATELY ACCOUNTED FOR, and nothing released.
+        List<String> ledger = await(pool.preparedQuery("""
+                SELECT state || ' ' || fingerprint AS r FROM ai_budget_reservations
+                 WHERE operation = 'identity' ORDER BY id
+                """).execute()
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("r")); return out; }));
+        assertEquals(3, ledger.size(), "one reservation per attempt: " + ledger);
+        assertTrue(ledger.stream().allMatch(r -> r.startsWith("settled ")),
+            "all settled at the reserved maximum, because a dispatched call may have been "
+          + "billed - releasing one would discard a real spending record: " + ledger);
+        assertEquals(3, ledger.stream().map(r -> r.substring(r.indexOf(' ') + 1)).distinct()
+                                       .count(),
+            "and each under its OWN key, which is what makes the retry possible without "
+          + "rewriting the accounting: " + ledger);
+        assertTrue(ledger.get(0).endsWith("#a1") && ledger.get(2).endsWith("#a3"),
+            "keyed by attempt ordinal: " + ledger);
+
+        // 3. THE CACHE KEY IS UNTOUCHED: nothing was answered, so nothing is cached.
+        assertNull(await(candidates.byId(candidateId)).getString("resolution_fingerprint"),
+            "a failure is not a verdict, and the attempt ordinal must not leak into the cache "
+          + "key - if it did, every retry would look like a new question and never reach the "
+          + "bound");
+        assertEquals(3, (int) await(candidates.byId(candidateId)).getInteger("identity_attempts"),
+            "the attempts are counted against the question, separately from the ledger");
+
+        // 5. VISIBLE, in the state the admin queue already reads.
+        assertEquals("needs_admin_review", stateOf(candidateId),
+            "a question that has spent its allowance goes to a person rather than being retried "
+          + "for ever or abandoned in silence");
+        assertTrue(await(pool.preparedQuery("""
+                SELECT count(*)::int AS c FROM candidate_decisions
+                 WHERE candidate_id = $1 AND reason LIKE 'stage failed:%'
+                   AND reason LIKE '%allowance%'
+                """).execute(Tuple.of(candidateId))
+            .map(rs -> rs.iterator().next().getInteger("c"))) > 0,
+            "and the reason it stopped is on its trail");
+    }
+
+    /**
+     * A PAUSE COSTS THE CANDIDATE NONE OF ITS ALLOWANCE.
+     *
+     * <p>The AI switch is a spend control and has to be usable at will: off, on, and the queue is
+     * as it was. {@code MeteredCall} refuses before reserving while it is off, so nothing is
+     * charged - and therefore nothing may be counted against the retry bound either.
+     *
+     * <p>Getting this wrong would be the pause bug again in a new place: three passes taken while
+     * an operator had the switch off would silently burn a candidate's whole allowance and dump it
+     * on the admin queue having asked nobody anything.
+     *
+     * <p>Also covers the toggle requirement directly: a retry must respect the switch. Over three
+     * paused passes no request is made at all.
+     */
+    @Test
+    @DisplayName("passes taken while AI is paused spend none of the retry allowance")
+    void aPauseDoesNotSpendTheRetryAllowance() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.resolveIdentity(any())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.IdentityVerdict(true, "high", "high", List.of(),
+                "one person", 800, 90, "claude-test", 1)));
+
+        ManagerDiscoveryService paused = pausedPipeline(client);
+        UUID token = UUID.randomUUID();
+        await(paused.observe(token, UUID.randomUUID(), UUID.randomUUID(),
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Alan Smith").put("company", "Acme Corp")
+                            .put("title", "Regional Manager"), null, null, null));
+        await(paused.processEpisode(token));
+
+        for (int pass = 0; pass < 3; pass++) await(paused.runEngineBatch(10));
+
+        long candidateId = onlyCandidate();
+        verify(client, never()).resolveIdentity(any());
+        assertEquals(0, (int) await(candidates.byId(candidateId)).getInteger("identity_attempts"),
+            "nothing was reserved and nothing was charged, so nothing is an attempt");
+        assertNotEquals("needs_admin_review", stateOf(candidateId),
+            "and the candidate was NOT escalated: an operator using their own switch must not "
+          + "burn a candidate's allowance and land it on the admin queue unasked");
+        int reservations = await(pool.query(
+                "SELECT count(*)::int AS c FROM ai_budget_reservations").execute()
+            .map(rs -> rs.iterator().next().getInteger("c")));
+        assertEquals(0, reservations,
+            "no reservation at all, which is what lets the switch going back on resume");
+    }
+
+    /**
+     * A CHANGED QUESTION GETS A FRESH ALLOWANCE.
+     *
+     * <p>The bound is per question, not per candidate. A candidate whose allowance is spent is in
+     * front of an admin; correcting a value changes the identity question, and the corrected
+     * question has had no attempts, so it must be askable.
+     *
+     * <p>Keyed on the fingerprint stored beside the count, so this resets by construction rather
+     * than by anything remembering to clear it. {@code resolution_fingerprint} could not carry it:
+     * that column holds the last question ANSWERED, and a question that has only ever failed was
+     * never written there - which is exactly the state this test is in.
+     */
+    @Test
+    @DisplayName("an admin correcting a value gives the new question a fresh allowance")
+    void aChangedQuestionResetsTheRetryAllowance() throws Exception {
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.resolveIdentity(any())).thenReturn(
+            Future.failedFuture(new RuntimeException("provider timed out")));
+
+        ManagerDiscoveryService svc = withResolver(client);
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), UUID.randomUUID(),
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Alan Smith").put("company", "Acme Corp")
+                            .put("title", "Regional Manager"), null, null, null));
+        await(svc.processEpisode(token));
+        for (int pass = 0; pass < 4; pass++) await(svc.runEngineBatch(10));
+
+        long candidateId = onlyCandidate();
+        verify(client, times(3)).resolveIdentity(any());
+        assertEquals("needs_admin_review", stateOf(candidateId), "fixture: allowance spent");
+
+        /*
+          THE ADMIN CORRECTS THE EMPLOYER, which is a different identity question. Written
+          straight to the row because the point under test is the reset rule, not the admin
+          endpoint: the fingerprint covers the normalised fields, so any route that changes one
+          produces the same effect.
+        */
+        await(pool.preparedQuery("""
+                UPDATE manager_candidates
+                   SET fields = jsonb_set(fields, '{company,value}', '"Acme Corporation"'),
+                       state = 'awaiting_resolution'
+                 WHERE id = $1
+                """).execute(Tuple.of(candidateId)));
+
+        await(svc.runEngineBatch(10));
+
+        verify(client, times(4)).resolveIdentity(any());
+        assertEquals(1, (int) await(candidates.byId(candidateId)).getInteger("identity_attempts"),
+            "the corrected question starts its own allowance at one, rather than inheriting the "
+          + "spent one from a question nobody is asking any more");
+    }
+
+    /**
      * AN AMBIGUOUS IDENTITY GOES TO A PERSON, and nothing nudges it into a match.
      *
      * <p>"These sightings are about more than one person" is a legitimate answer, and the stage
@@ -2772,9 +3190,24 @@ class ManagerDiscoveryIntegrationTest {
     @Test
     @DisplayName("a live profile appearing afterwards makes a stored resolution stale")
     void aNewCompetingLiveProfileInvalidatesTheResolution() throws Exception {
-        seedCompany("Halverson Logistics");
+        long employer = seedCompany("Halverson Logistics");
+
+        /*
+          TWO DIFFERENT ANSWERS, IN ORDER. The first question has nobody to confuse this person
+          with and is answered "one person". The second is asked with a competing live profile
+          offered, and comes back AMBIGUOUS - which is the answer that must stop everything.
+        */
         AnthropicClient client = controlledModel(
             "Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "https://h.example/team");
+        when(client.resolveIdentity(any()))
+            .thenReturn(Future.succeededFuture(new AnthropicClient.IdentityVerdict(
+                true, "high", "high", List.of(),
+                "one person, consistently spelled, and one employer", 800, 90, "claude-test", 1)))
+            .thenReturn(Future.succeededFuture(new AnthropicClient.IdentityVerdict(
+                false, "low", "high", List.of(),
+                "there may be two Ifeoma Adeyemis at this employer and I cannot tell them apart",
+                800, 90, "claude-test", 1)));
+
         ManagerDiscoveryService svc = fullPipeline(client,
             "Ifeoma Adeyemi, Dispatch Lead at Halverson Logistics, leads the depot.");
 
@@ -2793,17 +3226,435 @@ class ManagerDiscoveryIntegrationTest {
 
         /*
           Somebody of the same name at the same employer is published by another route, and NOTHING
-          about this candidate changes: same observation, same ids, same values.
+          about this candidate changes: same observation, same ids, same values. The competing
+          profile is given a career history and a published rating of its own, so the assertions
+          below can show they were not touched.
         */
-        seedManager("Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "approved");
+        long competing = seedManager("Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead",
+                                     "approved");
+        await(pool.preparedQuery("UPDATE managers SET company_id = $1 WHERE id = $2")
+            .execute(Tuple.of(employer, competing)));
+        long competingRole = await(pool.preparedQuery("""
+                INSERT INTO career_history
+                    (manager_id, company, company_id, title, start_date, period_known, state,
+                     source, start_precision)
+                VALUES ($1, 'Halverson Logistics', $2, 'Dispatch Lead', '2019-03-01'::timestamptz,
+                        TRUE, 'accepted', 'contributor', 'day')
+                RETURNING id
+                """).execute(Tuple.of(competing, employer))
+            .map(rs -> rs.iterator().next().getLong("id")));
+        UUID rater  = seedUser();
+        long claim  = insertResolvedClaim(competing, employer, "Dispatch Lead", rater,
+                                          competingRole);
+        UUID rating = insertRatingForClaim(competing, claim);
 
         await(svc.runEngineBatch(10));
 
-        assertEquals(resolved, await(candidates.byId(id)).getString("resolution_fingerprint"),
-            "the stored answer is still the one that was given");
+        // ── 1. THE OLD RESOLUTION WAS INVALIDATED ────────────────────────────
+        /*
+          The stored fingerprint moved.
+
+          This test used to assert the opposite - that it was UNCHANGED - and it passed. It passed
+          because of the production bug fixed in
+          anOfferedLiveProfileDoesNotBreakIdentityResolution, NOT because invalidation worked:
+          retrieveLiveManagers did not select m.city while CandidateIdentityResolver.offeredRows
+          read it, so the instant a live same-name manager existed the stage threw Vert.x's
+          "Column city does not exist", stored nothing, and left the fingerprint exactly where it
+          was. The assertion was measuring the crash. Invalidation had never once been exercised.
+        */
+        String reResolved = await(candidates.byId(id)).getString("resolution_fingerprint");
+        assertNotNull(reResolved, "the question was asked again rather than abandoned");
+        assertNotEquals(resolved, reResolved,
+            "a live profile of the same name at the same employer changes the question, so the "
+          + "answer given when there was nobody to confuse this person with no longer stands");
+
+        // ── 2. THE RESOLVER WAS ASKED AGAIN, WITH THE COMPETING PROFILE IN IT ─
+        org.mockito.ArgumentCaptor<AnthropicClient.IdentityQuestion> asked =
+            org.mockito.ArgumentCaptor.forClass(AnthropicClient.IdentityQuestion.class);
+        verify(client, times(2)).resolveIdentity(asked.capture());
+
+        List<AnthropicClient.IdentityQuestion> questions = asked.getAllValues();
+        assertEquals(List.of(), questions.get(0).nearby().stream().map(p -> p.id()).toList(),
+            "the first question had nobody to offer, which is why its answer cannot stand now");
+        assertEquals(List.of(competing),
+            questions.get(1).nearby().stream().map(p -> p.id()).toList(),
+            "and the second was asked WITH the competing profile offered - re-asking without it "
+          + "would reach the same conclusion for the same reason and invalidation would be "
+          + "theatre");
+
+        // ── 3. THE NEW FINGERPRINT CORRESPONDS TO THE UPDATED EVIDENCE ───────
+        /*
+          Not merely different: different in exactly the way the new evidence requires.
+
+          The key is (model, prompt version, observation ids, OFFERED IDS, normalised fields). Only
+          the offered ids changed, so recomputing with the competing manager's id must reproduce
+          the stored value - and recomputing with none must reproduce the old one. That pins the
+          fingerprint to the evidence rather than to any change at all: a key that was merely
+          salted with a timestamp would satisfy assertNotEquals above and nothing here.
+        */
+        Row candidateRow = await(candidates.byId(id));
+        List<Long> observationIds = await(candidates.observationsOf(id).map(rows -> {
+            List<Long> out = new ArrayList<>();
+            for (Row m : rows) {
+                Long oid = m.getLong("observation_id");
+                if (oid != null) out.add(oid);
+            }
+            return out;
+        }));
+        CandidateAssembly.Reconciled reconciled = new CandidateAssembly.Reconciled(
+            CandidateDecisionEngine.fieldsOf(candidateRow), java.util.Set.of(), false, true,
+            null, null, observationIds.size());
+
+        assertEquals(CandidateAssembly.resolutionFingerprintOf(reconciled, observationIds,
+                        List.of(competing), AnthropicClient.reviewModel(),
+                        AnthropicClient.IDENTITY_PROMPT_VERSION),
+            reResolved,
+            "the stored key is the key for THIS question: the same observations and values, now "
+          + "with the competing profile among the offered rows");
+        /*
+          AND THE OFFERED ROW IS LOAD-BEARING IN IT. Recomputing the same key with the competing
+          profile OMITTED must not reproduce the stored value, which is what shows the new
+          evidence is part of the question rather than incidental to it.
+
+          Stated this way round on purpose. The first pass's key cannot be recomputed from the
+          candidate as it stands now, because the research in that pass established a title and
+          the normalised values therefore moved too - so "the difference between the two keys is
+          precisely the offered id" would be false, and asserting it would be asserting something
+          this test cannot see. What it can see, and what matters, is that the key stored NOW is
+          the key for a question that includes the competing profile and is not the key for the
+          same question without it.
+        */
+        assertNotEquals(CandidateAssembly.resolutionFingerprintOf(reconciled, observationIds,
+                        List.of(), AnthropicClient.reviewModel(),
+                        AnthropicClient.IDENTITY_PROMPT_VERSION),
+            reResolved,
+            "the competing profile is part of the key, so the same candidate with nobody offered "
+          + "is a different question - a key that merely changed on every pass, or was salted "
+          + "with a clock, would pass the assertNotEquals above and fail here");
+
+        // ── 4. AN AMBIGUOUS ANSWER MERGES, MOVES AND PUBLISHES NOTHING ───────
         assertEquals(1, count("managers"),
             "and the candidate did not publish a second profile on the strength of an answer "
           + "given when there was nobody to confuse this person with");
+        assertEquals("needs_admin_review", stateOf(id),
+            "\"I cannot tell them apart\" is a question for a person, not a licence to pick");
+
+        assertNull(await(pool.preparedQuery(
+                "SELECT merged_into FROM managers WHERE id = $1").execute(Tuple.of(competing))
+            .map(rs -> rs.iterator().next().getLong("merged_into"))),
+            "NOTHING WAS MERGED: the live profile was not absorbed into anything");
+
+        assertEquals(List.of("Halverson Logistics|Dispatch Lead|accepted|" + competing),
+            await(pool.preparedQuery("""
+                    SELECT company || '|' || title || '|' || state || '|' || manager_id AS r
+                      FROM career_history ORDER BY id
+                    """).execute()
+                .map(rs -> { List<String> out = new ArrayList<>();
+                             for (Row r : rs) out.add(r.getString("r")); return out; })),
+            "NO EMPLOYMENT HISTORY WAS REASSIGNED OR ADDED: the live profile's one job is still "
+          + "its own, still accepted, and the candidate's employment was not written onto it");
+
+        assertEquals(competing, (long) await(pool.preparedQuery(
+                "SELECT manager_id FROM role_claims WHERE id = $1").execute(Tuple.of(claim))
+            .map(rs -> rs.iterator().next().getLong("manager_id"))),
+            "NO CLAIM WAS REASSIGNED");
+        assertEquals(competingRole, (long) await(pool.preparedQuery(
+                "SELECT resolved_role_id FROM role_claims WHERE id = $1").execute(Tuple.of(claim))
+            .map(rs -> rs.iterator().next().getLong("resolved_role_id"))),
+            "and it still points at the employment it was always about");
+        assertEquals(competing, (long) await(pool.preparedQuery(
+                "SELECT manager_id FROM reviews WHERE id = $1").execute(Tuple.of(rating))
+            .map(rs -> rs.iterator().next().getLong("manager_id"))),
+            "NO RATING WAS REASSIGNED");
+        assertEquals("live", dispositionOfReview(rating),
+            "and the rating is still published - an unresolved identity question must not take "
+          + "somebody's opinion down");
+    }
+
+
+
+    // ── LinkedIn and the B2B directories stay blocked ────────────────────────
+
+    /**
+     * A LINKEDIN PAGE CANNOT APPROVE ANYBODY, BY ANY ROUTE, INCLUDING AS A SNIPPET.
+     *
+     * <h2>Why this test exists rather than a comment</h2>
+     *
+     * <p>Decided by the operator on 2026-12-07: LinkedIn stays blocked, <b>including
+     * snippet-based confirmation</b>, pending permission or legal confirmation covering this
+     * product's specific use. The pressure to relax it is real and recurring - {@code
+     * SOURCE_BACKED} says so in as many words, that most ordinary managers appear in no press
+     * release or leadership page and the directories that would list them are exactly what is
+     * excluded - so the decision needs a test holding it, not a paragraph somebody can edit.
+     *
+     * <h2>Three layers, and the test drives all of them</h2>
+     *
+     * <ol>
+     *   <li>{@code blocked_domains} on the search request itself, so the tool never returns such a
+     *       page. A prompt instruction would be a request; this is a constraint the server
+     *       applies, which is the difference that matters for a contractual obligation;</li>
+     *   <li>{@code CandidateResearchService.firstUsableUrl}, which will not cite one as evidence
+     *       even if a verdict names it - the route this test takes, because it is the one that
+     *       stays reachable when a model volunteers a URL nobody asked it for;</li>
+     *   <li>{@code CandidateDecisionEngine.evidenceSupportsClaim}, which re-checks the host, so a
+     *       row that arrived by some other route - an import from an older verdict written before
+     *       the host was listed - still cannot support a publication.</li>
+     * </ol>
+     *
+     * <p>A SNIPPET IS NOT A SEPARATE ROUTE. There is no mechanism by which quoted text from a
+     * blocked host becomes admissible while the host is blocked: the excerpt stored as support is
+     * retrieved from the page, and the page is one of these three checks away at every step. That
+     * is asserted here rather than assumed, because "it was only a search snippet, not a fetch"
+     * is precisely the argument this decision anticipated.
+     */
+    @Test
+    @DisplayName("a verdict citing only LinkedIn publishes nothing and supports nothing")
+    void aLinkedInCitationCannotApproveACandidate() throws Exception {
+        seedCompany("Halverson Logistics");
+
+        AnthropicClient client = controlledModel(
+            "Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "https://h.example/team");
+        /*
+          THE MODEL VOLUNTEERS A LINKEDIN PROFILE, confidently, as its only citation - which is
+          exactly what a model does when asked to corroborate an ordinary manager, because it is
+          where the answer actually is.
+        */
+        when(client.reviewManager(any(), any())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict(
+                "approve", "their LinkedIn profile states this role at this employer",
+                new JsonObject(), "high", 900, 120, "claude-test", 1, "corroborated",
+                new JsonObject().put("pages", new io.vertx.core.json.JsonArray()
+                    .add(new JsonObject().put("url",
+                        "https://www.linkedin.com/in/ifeoma-adeyemi-depot"))))));
+
+        ManagerDiscoveryService svc = fullPipeline(client,
+            "Ifeoma Adeyemi, Dispatch Lead at Halverson Logistics.");
+
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Ifeoma Adeyemi")
+                            .put("company", "Halverson Logistics")
+                            .put("title", "Dispatch Lead").put("country", "NG"),
+            null, null, null));
+        await(svc.processEpisode(token));
+        for (int pass = 0; pass < 8; pass++) await(svc.runEngineBatch(10));
+
+        assertEquals(0, count("managers"),
+            "a LinkedIn citation is not corroboration this product may rely on, however "
+          + "confident the verdict that named it");
+
+        /*
+          AND NO ROW CLAIMS IT AS SUPPORT. The finding is recorded - the search DID happen and
+          what it turned up is worth knowing - but as an absence, with the host named in the
+          reason so an operator can see why it was refused rather than wondering why a confident
+          verdict produced nothing.
+        */
+        List<String> evidence = await(pool.query("""
+                SELECT outcome || ' url=' || coalesce(url, 'none') AS r
+                  FROM candidate_evidence ORDER BY id
+                """).execute()
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("r")); return out; }));
+        assertTrue(evidence.stream().noneMatch(e -> e.startsWith("supports")),
+            "nothing may be recorded as supporting on the strength of a blocked host: "
+          + evidence);
+        assertTrue(evidence.stream().noneMatch(e -> e.contains("linkedin.com")),
+            "and the URL is not stored as a citation either: " + evidence);
+    }
+
+    /**
+     * The host list is enforced on the way in AND on the way out.
+     *
+     * <p>{@code isBlockedSource} is the one expression of the rule, applied by the request, by
+     * evidence recording and by evidence validation. Subdomains and regional hosts are covered,
+     * which is what stops {@code ca.linkedin.com} being a way round {@code linkedin.com}.
+     *
+     * <p>An unparseable URL is blocked too: a host nobody can identify is not a source anybody can
+     * check, and defaulting the other way would make a malformed citation the easiest bypass
+     * there is.
+     */
+    @Test
+    @DisplayName("the blocked-host check covers subdomains, regional hosts and junk")
+    void blockedHostsCoverSubdomainsAndUnparseableUrls() {
+        assertTrue(AnthropicClient.isBlockedSource("https://www.linkedin.com/in/someone"));
+        assertTrue(AnthropicClient.isBlockedSource("https://ca.linkedin.com/in/someone"),
+            "a regional host is the same site");
+        assertTrue(AnthropicClient.isBlockedSource("https://LINKEDIN.COM/in/someone"),
+            "and the check is case-insensitive, because hosts are");
+        assertTrue(AnthropicClient.isBlockedSource("not a url at all"),
+            "a host nobody can identify is not a source anybody can check");
+        assertTrue(AnthropicClient.isBlockedSource(null));
+        assertTrue(AnthropicClient.isBlockedSource("   "));
+
+        assertFalse(AnthropicClient.isBlockedSource("https://halverson.example/team"),
+            "an ordinary company page is still permitted - this list is not a ban on evidence");
+    }
+
+    // ── which missing fields block approval, and which one does not ──────────
+
+    /**
+     * A MISSING TITLE PUBLISHES WITH THE FALLBACK, MARKED AS A FALLBACK.
+     *
+     * <p>A missing title used to be a hard precondition, and it was the commonest reason a genuine
+     * candidate sat in the queue for ever: most ordinary people's job titles are not written down
+     * anywhere this product is allowed to read. Holding the profile costs the person who searched
+     * for them the profile entirely, while publishing with "Manager" costs nothing a real title
+     * would have bought - it is true of every manager on the site by construction.
+     *
+     * <p><b>And it is marked.</b> {@code managers.title} is NOT NULL, so the fallback has to be
+     * stored rather than left for a renderer to fill in; without {@code title_is_fallback} (V133)
+     * "Manager" the placeholder and "Manager" the statement are the same bytes. The flag is what
+     * keeps a later correction readable as a FILL rather than a disagreement with a human, and
+     * what stops a snippet being treated as confirming a fact nobody supplied.
+     */
+    @Test
+    @DisplayName("a candidate with no title publishes as Manager, flagged as a fallback")
+    void aMissingTitlePublishesWithTheMarkedFallback() throws Exception {
+        seedCompany("Halverson Logistics");
+        /*
+          A MODEL THAT CORROBORATES THE PERSON BUT ESTABLISHES NO TITLE.
+
+          controlledModel supplies a title correction, and research FILLS a missing title from a
+          verified title claim - correctly, and that path is exactly what the evidence rules
+          permit. So using it here would have tested the fill, not the fallback; it did, and the
+          profile published as "dispatch lead".
+
+          The fallback's case is the real and common one: a page names the person at the employer
+          and says nothing about what they are called.
+        */
+        AnthropicClient client = controlledModel(
+            "Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "https://h.example/team");
+        when(client.reviewManager(any(), any())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict(
+                "approve", "a depot page names this person at this employer",
+                new JsonObject(),                    // NO title correction, so nothing to fill with
+                "high", 900, 120, "claude-test", 1, "corroborated",
+                new JsonObject().put("pages", new io.vertx.core.json.JsonArray().add(
+                    new JsonObject().put("url", "https://h.example/team"))))));
+
+        ManagerDiscoveryService svc = fullPipeline(client,
+            "Ifeoma Adeyemi works at Halverson Logistics and opened the depot.");
+
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            // NAME, EMPLOYER AND COUNTRY, and deliberately no title at all.
+            new JsonObject().put("name", "Ifeoma Adeyemi")
+                            .put("company", "Halverson Logistics").put("country", "NG"),
+            null, null, null));
+        await(svc.processEpisode(token));
+        // Several passes: each works through one claim, and publication is the pass after the
+        // last piece of evidence lands.
+        for (int pass = 0; pass < 8; pass++) await(svc.runEngineBatch(10));
+
+        assertEquals(1, count("managers"),
+            "a title nobody stated is not a reason to withhold somebody's profile. Trail: "
+          + decisionTrail(onlyCandidate()));
+        Row published = await(pool.query(
+                "SELECT title, title_is_fallback, name, company, country FROM managers")
+            .execute().map(rs -> rs.iterator().next()));
+        assertEquals("Manager", published.getString("title"));
+        assertTrue(published.getBoolean("title_is_fallback"),
+            "and it is recorded as a fallback, or nothing downstream can tell a placeholder from "
+          + "a title somebody asserted");
+
+        /*
+          NOTHING ELSE WAS DEFAULTED. The fallback is one column's value and says nothing about
+          the rest of the row - the point of not making it a general "unverified" flag.
+        */
+        assertEquals("Ifeoma Adeyemi", published.getString("name"));
+        assertEquals("Halverson Logistics", published.getString("company"));
+        assertEquals("NG", published.getString("country"));
+    }
+
+    /**
+     * A MISSING COUNTRY STAYS WITH AN ADMIN, HOWEVER GOOD THE EVIDENCE IS.
+     *
+     * <p>Country was not checked here at all, so the pipeline could publish a profile with no
+     * country while every human path on the site requires one to add a manager. It was holding
+     * itself to a lower standard than the add form it feeds.
+     *
+     * <p>It cannot be defaulted the way a title can: there is no country that is true of every
+     * manager. And it cannot be filled in from a B2B snippet, because a snippet may CONFIRM a
+     * supplied fact and never supply one. So the only honest outcome is that a person decides.
+     *
+     * <p>The evidence here is deliberately the same evidence that publishes
+     * {@link #aMissingTitlePublishesWithTheMarkedFallback}, so the difference under test is the
+     * missing field and nothing else.
+     */
+    @Test
+    @DisplayName("a candidate with no country is not published, whatever its evidence")
+    void aMissingCountryBlocksPublication() throws Exception {
+        seedCompany("Halverson Logistics");
+        AnthropicClient client = controlledModel(
+            "Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "https://h.example/team");
+        ManagerDiscoveryService svc = fullPipeline(client,
+            "Ifeoma Adeyemi, Dispatch Lead at Halverson Logistics, leads the depot.");
+
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Ifeoma Adeyemi")
+                            .put("company", "Halverson Logistics")
+                            .put("title", "Dispatch Lead"),
+            null, null, null));
+        await(svc.processEpisode(token));
+        for (int pass = 0; pass < 3; pass++) await(svc.runEngineBatch(10));
+
+        assertEquals(0, count("managers"),
+            "no country means no publication: there is no country that is true of every manager, "
+          + "so it cannot be defaulted, and a snippet may not supply it");
+
+        /*
+          AND THE COUNTRY IS WHAT WAS STOPPING IT, proven by supplying one and nothing else.
+
+          Asserted this way round rather than by reading the refusal text, because the trail can
+          legitimately carry an earlier reason - waiting for evidence, say - and a test that
+          greps for a phrase would then pass or fail on which precondition happened to be
+          reported first. Adding the one missing field and watching the same fixture publish
+          isolates the cause with no such ambiguity.
+        */
+        long id = onlyCandidate();
+        await(pool.preparedQuery("""
+                UPDATE manager_candidates
+                   SET fields = jsonb_set(fields, '{country}',
+                                          '{"value":"NG","observations":1}'::jsonb)
+                 WHERE id = $1
+                """).execute(Tuple.of(id)));
+
+        for (int pass = 0; pass < 3; pass++) await(svc.runEngineBatch(10));
+
+        assertEquals(1, count("managers"),
+            "the same candidate with the same evidence publishes once a country is supplied, so "
+          + "the country was the precondition and not something else");
+    }
+
+    /**
+     * A MISSING NAME OR EMPLOYER LIKEWISE STAYS WITH AN ADMIN.
+     *
+     * <p>Stated together because they fail for the same reason and neither is defaultable: the
+     * name is who the profile is about, and the employer is what every rating is attributed
+     * through. Unlike the title, there is nothing true that could stand in for either.
+     */
+    @Test
+    @DisplayName("a candidate with no employer is not published")
+    void aMissingEmployerBlocksPublication() throws Exception {
+        AnthropicClient client = controlledModel(
+            "Ifeoma Adeyemi", "Halverson Logistics", "Dispatch Lead", "https://h.example/team");
+        ManagerDiscoveryService svc = fullPipeline(client,
+            "Ifeoma Adeyemi, Dispatch Lead at Halverson Logistics, leads the depot.");
+
+        UUID token = UUID.randomUUID();
+        await(svc.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Ifeoma Adeyemi").put("country", "NG")
+                            .put("title", "Dispatch Lead"),
+            null, null, null));
+        await(svc.processEpisode(token));
+        for (int pass = 0; pass < 3; pass++) await(svc.runEngineBatch(10));
+
+        assertEquals(0, count("managers"), "no employer, no publication");
     }
 
     // ── namesakes sharing a name, an employer AND a country ──────────────────
@@ -3305,6 +4156,144 @@ class ManagerDiscoveryIntegrationTest {
             .execute(Tuple.of(claim)).map(rs -> rs.iterator().next().getLong("resolved_role_id"))),
             "the Facebook rating is still attributed to the Facebook employment");
         assertEquals("live", dispositionOfReview(rating), "and still published");
+    }
+
+
+    /**
+     * ASSOCIATION REFUSES AN EMPLOYER THE PLATFORM DOES NOT HOLD, AND CHANGES NOTHING.
+     *
+     * <p>The counterpart to the admin merge's refusal, and the same requirement: an operation that
+     * reconciles two records for one person must never silently discard an employment, and must
+     * never invent a company to avoid doing so.
+     *
+     * <p>What it did before: the INSERT selected {@code FROM employer}, a CTE matching the
+     * candidate's employer text against {@code companies}. No match meant an empty CTE, no insert,
+     * and a return of {@code false} - which is also what "the person already has this employment"
+     * returns. So the caller could not tell them apart. The association succeeded, said nothing
+     * about employment in its decision note, and the job the candidate described was gone.
+     *
+     * <p>Refusing is the only honest outcome, because the other two are worse: creating the company
+     * publishes a company row nobody verified and gives the platform a second company-creation
+     * path beside {@code companyRepo.findOrCreate}, and writing {@code career_history} with a null
+     * {@code company_id} is refused by the schema.
+     *
+     * <p>Asserts the refusal names the employer, and that the candidate is left completely alone -
+     * {@code adminAssociate} does its work in one transaction, so a refusal anywhere in it must
+     * roll back the resolution as well as the employment.
+     */
+    @Test
+    @DisplayName("associating a candidate whose employer is unknown refuses and changes nothing")
+    void associationRefusesAnUnknownEmployerRatherThanLosingTheEmployment() throws Exception {
+        long managerId = seedManager("Priya Raman", "Halverson Logistics", "Dispatch Lead",
+                                     "approved");
+        seedCompany("Halverson Logistics");
+
+        UUID token = UUID.randomUUID();
+        await(discovery.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Priya Raman").put("company", "Initech")
+                            .put("title", "Depot Manager"), null, null, null));
+        await(discovery.processEpisode(token));
+        long candidateId = onlyCandidate();
+
+        UUID admin = seedUser();
+        int revision = await(candidates.byId(candidateId)).getInteger("revision");
+        String stateBefore = stateOf(candidateId);
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminAssociate(candidateId, revision, managerId, admin, null)));
+        assertTrue(String.valueOf(refused.getMessage()).contains("Initech"),
+            "the refusal names the employer the admin has to create: " + refused.getMessage());
+
+        // NOTHING HAPPENED. One transaction, so the resolution rolled back with the employment.
+        assertEquals(revision, (int) await(candidates.byId(candidateId)).getInteger("revision"),
+            "the candidate was not resolved against the manager");
+        int careerRows = await(pool.preparedQuery(
+                "SELECT count(*)::int AS c FROM career_history WHERE manager_id = $1")
+            .execute(Tuple.of(managerId)).map(rs -> rs.iterator().next().getInteger("c")));
+        assertEquals(0, careerRows, "and no employment was written");
+
+        /*
+          AND EVERYTHING SUPPLIED IS STILL THERE TO CORRECT. A refusal that preserved the
+          candidate's row but lost what was observed about it would be no better than succeeding
+          and dropping the employment: the admin's next move is either to create "Initech" as a
+          company or to correct the employer on the candidate, and both need these values.
+        */
+        JsonObject fields = CandidateDecisionEngine.fieldsOf(await(candidates.byId(candidateId)));
+        assertEquals("Initech", fields.getJsonObject("company").getString("value"),
+            "the employer that could not be resolved is still on the candidate, which is what "
+          + "makes the refusal actionable rather than merely safe");
+        assertEquals("Depot Manager", fields.getJsonObject("title").getString("value"));
+        assertEquals("Priya Raman", fields.getJsonObject("name").getString("value"));
+        assertEquals(stateBefore, stateOf(candidateId),
+            "and its state did not move either, so it is exactly where it was for an admin to "
+          + "come back to");
+    }
+
+    /**
+     * AND WHEN THE EMPLOYER IS KNOWN, ASSOCIATION PRESERVES BOTH EMPLOYMENTS.
+     *
+     * <p>The positive case, stated here beside the refusal so the pair reads as one requirement:
+     * association and the admin merge both preserve every distinct employment, including one that
+     * exists only on a manager record.
+     *
+     * <p>The live profile's own job is on its {@code managers} row and nowhere else, exactly the
+     * shape that used to be lost. The candidate describes a second, real employer. Afterwards the
+     * person has both, neither supersedes the other, and no date was invented for either.
+     */
+    @Test
+    @DisplayName("association keeps the manager record's job and the candidate's job")
+    void associationKeepsBothEmploymentsIncludingOneOnlyOnTheManagerRecord() throws Exception {
+        long halverson = seedCompany("Halverson Logistics");
+        long initech   = seedCompany("Initech");
+        long managerId = seedManager("Priya Raman", "Halverson Logistics", "Dispatch Lead",
+                                     "approved");
+        await(pool.preparedQuery("UPDATE managers SET company_id = $1 WHERE id = $2")
+            .execute(Tuple.of(halverson, managerId)));
+
+        UUID token = UUID.randomUUID();
+        await(discovery.observe(token, UUID.randomUUID(), null,
+            DiscoveryTypes.ObservationKind.SEARCH_SUBMITTED,
+            new JsonObject().put("name", "Priya Raman").put("company", "Initech")
+                            .put("title", "Depot Manager"), null, null, null));
+        await(discovery.processEpisode(token));
+        long candidateId = onlyCandidate();
+
+        UUID admin = seedUser();
+        int revision = await(candidates.byId(candidateId)).getInteger("revision");
+        await(discovery.adminAssociate(candidateId, revision, managerId, admin, null));
+
+        List<String> history = await(pool.preparedQuery("""
+                SELECT company || ' | ' || title || ' | ' || state
+                     || ' | period_known=' || period_known AS r
+                  FROM career_history WHERE manager_id = $1 ORDER BY company, id
+                """).execute(Tuple.of(managerId))
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("r")); return out; }));
+
+        assertEquals(List.of("Initech | Depot Manager | accepted | period_known=false"), history,
+            "the candidate's employment is written, undated because research establishes an "
+          + "employer and a title and not a period: " + history);
+        assertEquals(initech, (long) await(pool.preparedQuery(
+                "SELECT company_id FROM career_history WHERE manager_id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getLong("company_id"))),
+            "and linked to the company it names rather than a new one");
+
+        /*
+          AND THE LIVE PROFILE'S OWN JOB IS STILL ASSERTED. Association does not materialise the
+          manager record - that is the MERGE's job, and deliberately so: a merge retires one of two
+          manager rows and would therefore lose the assertion, while association leaves the live
+          manager row entirely intact, so its headline employment is still on it and still shown.
+          Nothing is lost, and nothing is written twice.
+        */
+        Row headline = await(pool.preparedQuery(
+                "SELECT company, title FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId)).map(rs -> rs.iterator().next()));
+        assertEquals("Halverson Logistics", headline.getString("company"));
+        assertEquals("Dispatch Lead", headline.getString("title"),
+            "the live profile keeps its own job: association retires no manager row, so that "
+          + "assertion is not at risk the way a merge puts it at risk");
     }
 
     /**

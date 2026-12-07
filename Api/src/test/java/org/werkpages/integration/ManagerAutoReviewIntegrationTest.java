@@ -23,6 +23,7 @@ import org.werkpages.service.AnthropicClient;
 import org.werkpages.service.ManagerAutoReviewService;
 
 import java.util.List;
+import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -150,6 +151,222 @@ class ManagerAutoReviewIntegrationTest {
         */
         assertNotNull(stampOf(id), "auto_reviewed_at is what stops the sweep retrying for ever");
         assertEquals("error", outcomeOf(id));
+    }
+
+    /**
+     * PAUSING IS NOT A DECISION, AND MUST COST NOTHING.
+     *
+     * <p>The operator's AI switch is a spend control. It has to be usable at will: switch off,
+     * switch on, and find the queue exactly as it was.
+     *
+     * <p>It was not. {@code reviewManager} throws {@link AnthropicClient.ProcessingPaused} while
+     * the switch is off, the recover above treated that like any other failure, and so every row
+     * the sweep touched during a pause was written an {@code error} verdict AND stamped with
+     * {@code auto_reviewed_at}. The sweep only ever selects {@code auto_reviewed_at IS NULL}, so
+     * those rows left the queue permanently, unjudged, up to fifty per pass. Turning the switch
+     * back on did not bring them back.
+     *
+     * <p>{@code MeteredCall} already states the intended contract in as many words: nothing is
+     * attempted, "which is what lets the switch going back on resume rather than retry". This
+     * path simply did not honour it.
+     *
+     * <p>Contrast {@link #theRowIsStampedEvenWhenTheCallFailed}, directly above, which must keep
+     * working: a real API failure IS a decision about the row and is still recorded and stamped,
+     * so the sweep does not pay for it again every night. The difference is that a paused call
+     * never reached the provider and cost nothing, so there is nothing to record and no reason
+     * to give up on the row.
+     */
+    @Test
+    void pausingAiProcessingRecordsNothingAndLeavesTheRowQueued() throws Exception {
+        long id = insertPending("Paula Winterhalter");
+        AnthropicClient client = mock(AnthropicClient.class);
+        when(client.reviewManager(any(), anyList()))
+            .thenReturn(Future.failedFuture(new AnthropicClient.ProcessingPaused("manager review")));
+
+        await(service(client, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertNull(stampOf(id),
+            "a paused call must leave auto_reviewed_at null, or the sweep never looks at this "
+            + "row again and the operator has silently lost it by using their own switch");
+        assertEquals(0L, verdictCount(id),
+            "and must write no verdict at all: nothing was asked, so there is nothing to record");
+        assertEquals("pending_approval", statusOf(id), "the submission stays exactly where it was");
+    }
+
+    /** And the row is still judgeable the moment the switch goes back on. */
+    @Test
+    void aRowSkippedWhilePausedIsJudgedNormallyAfterwards() throws Exception {
+        long id = insertPending("Paula Winterhalter");
+
+        AnthropicClient paused = mock(AnthropicClient.class);
+        when(paused.reviewManager(any(), anyList()))
+            .thenReturn(Future.failedFuture(new AnthropicClient.ProcessingPaused("manager review")));
+        await(service(paused, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        AnthropicClient resumed = mock(AnthropicClient.class);
+        when(resumed.reviewManager(any(), anyList())).thenReturn(Future.succeededFuture(
+            new AnthropicClient.AutoReviewVerdict("approve", "Reads fine.",
+                new JsonObject(), "high", 700, 120, "claude-haiku-5-5", 4, "none",
+                new JsonObject().put("corroboration", "nothing found"))));
+
+        await(service(resumed, ManagerAutoReviewService.Mode.SHADOW).review(id));
+
+        assertEquals("approve", latestVerdict(id),
+            "resuming must pick the row up again, which is the whole point of not stamping it");
+        assertNotNull(stampOf(id));
+    }
+
+
+    // ── the repair preview for rows burned before the pause fix ──────────────
+
+    /**
+     * THE REPAIR SET IS NARROW, AND THIS PROVES WHAT IT EXCLUDES.
+     *
+     * <p>The pause fix above stops rows being burned from here on. It does nothing for the rows
+     * burned BEFORE it, which are still sitting outside the sweep's selection with a stamp they
+     * should never have received. {@code
+     * db/preflight/pause_burned_auto_reviews_preview.sql} finds them.
+     *
+     * <p>This test holds that script's section 3 - the query that decides exactly which managers a
+     * repair would touch - against a database seeded with one of each case. <b>The query text here
+     * is the script's, deliberately duplicated</b>: a targeting rule nobody can test is a targeting
+     * rule nobody should run against production, and the whole risk of this repair is over-reach.
+     *
+     * <p>The four cases, and why only the first is repairable:
+     *
+     * <ol>
+     *   <li><b>burned and nothing since</b> - the pause wrote the stamp, the manager is still
+     *       pending, nothing has judged it. REPAIRABLE;</li>
+     *   <li><b>burned, then judged for real</b> - a later genuine verdict exists, so
+     *       {@code auto_reviewed_at} is that verdict's stamp and not the pause's. Clearing it
+     *       would re-spend money on an answered question;</li>
+     *   <li><b>burned, then decided by a person</b> - an admin has approved it. The AI queue has
+     *       no further business with a row a human has ruled on, and requeueing it would put an
+     *       approved manager back in front of the model;</li>
+     *   <li><b>a genuine provider failure</b> - dispatched, possibly billed, deliberately given up
+     *       on so the sweep does not pay again every night. This is the case a blanket
+     *       "reset everything with auto_review_outcome = 'error'" would wrongly sweep up, and
+     *       excluding it is the entire reason the repair matches on the pause message.</li>
+     * </ol>
+     */
+    @Test
+    void theRepairPreviewTargetsOnlyRowsBurnedByThePause() throws Exception {
+        String pauseMsg = "AI processing is switched off, so no manager review call was made";
+
+        long burnedOnly   = insertPending("Burned Only");
+        long judgedAfter  = insertPending("Judged After");
+        long decidedByHuman = insertPending("Decided By Human");
+        long realFailure  = insertPending("Real Failure");
+
+        // 1. burned by the pause, nothing since.
+        recordPauseBurn(burnedOnly, pauseMsg);
+
+        // 2. burned, then a genuine verdict arrived afterwards.
+        recordPauseBurn(judgedAfter, pauseMsg);
+        recordRealVerdict(judgedAfter, "approve", "reads fine");
+
+        // 3. burned, then an admin approved it.
+        recordPauseBurn(decidedByHuman, pauseMsg);
+        await(pool.preparedQuery("UPDATE managers SET approval_status = 'approved' WHERE id = $1")
+            .execute(Tuple.of(decidedByHuman)));
+
+        // 4. a real provider failure, which must stay given up on.
+        recordRealError(realFailure, "upstream returned 529 after 3 attempts");
+
+        List<Long> repairable = await(pool.preparedQuery("""
+                WITH latest AS (
+                    SELECT DISTINCT ON (manager_id)
+                           manager_id, id AS review_id, verdict, reason, created_at
+                      FROM manager_auto_reviews
+                     ORDER BY manager_id, created_at DESC, id DESC
+                )
+                SELECT m.id
+                  FROM managers m
+                  JOIN latest   l ON l.manager_id = m.id
+                 WHERE l.verdict = 'error'
+                   AND l.reason LIKE 'AI processing is switched off%'
+                   AND m.approval_status     = 'pending_approval'
+                   AND m.auto_review_outcome = 'error'
+                 ORDER BY m.id
+                """).execute()
+            .map(rs -> { List<Long> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getLong("id")); return out; }));
+
+        assertEquals(List.of(burnedOnly), repairable,
+            "only the row burned by the pause and untouched since is repairable. judgedAfter="
+          + judgedAfter + " was answered, decidedByHuman=" + decidedByHuman + " was ruled on by a "
+          + "person, realFailure=" + realFailure + " was dispatched and may have been billed");
+
+        /*
+          AND THE MESSAGE IS DOING ALL THE WORK, which is worth pinning down because the obvious
+          alternative discriminator does NOT exist.
+
+          `record` is called with its verdict argument null on EVERY failure path, so model,
+          confidence and the token counts are null on a genuine provider failure exactly as they
+          are on a paused one - V121's auto_review_model_verdicts_name_the_model constraint
+          exempts 'error' precisely so that is allowed. `realFailure` above is therefore seeded
+          the way production actually writes it, with no model, and it is STILL excluded. That is
+          the proof that the prefix match alone separates the two, and that a null model must
+          never be read as evidence of a pause.
+        */
+        Row consistency = await(pool.preparedQuery("""
+                SELECT count(*)               AS total,
+                       count(DISTINCT reason) AS distinct_messages,
+                       count(*) FILTER (WHERE acted) AS acted
+                  FROM manager_auto_reviews
+                 WHERE verdict = 'error' AND reason LIKE 'AI processing is switched off%'
+                """).execute().map(rs -> rs.iterator().next()));
+        assertEquals(3L, consistency.getLong("total"), "three pause rows were seeded");
+        assertEquals(1L, consistency.getLong("distinct_messages"),
+            "the pause message comes from one constructor, so every matched row carries the "
+          + "identical text - more than one means the match is catching something else");
+        assertEquals(0L, consistency.getLong("acted"),
+            "and a pause acted on nothing, because nothing was ever asked");
+    }
+
+    /** A row exactly as the pre-fix recover wrote it: error verdict, pause message, stamp set. */
+    private void recordPauseBurn(long managerId, String pauseMessage) throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO manager_auto_reviews (manager_id, verdict, subject_status, reason)
+                VALUES ($1, 'error', 'pending_approval', $2)
+                """).execute(Tuple.of(managerId, pauseMessage)));
+        await(pool.preparedQuery("""
+                UPDATE managers SET auto_review_outcome = 'error', auto_reviewed_at = now()
+                 WHERE id = $1
+                """).execute(Tuple.of(managerId)));
+    }
+
+    /**
+     * A genuine provider failure, seeded exactly as production writes one.
+     *
+     * <p><b>No model and no token counts</b>, because the recover passes a null verdict on every
+     * failure path. Seeding a model here would have made the test pass for the wrong reason and
+     * would have hidden that the message prefix is the only thing separating this from a pause.
+     */
+    private void recordRealError(long managerId, String reason) throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO manager_auto_reviews (manager_id, verdict, subject_status, reason)
+                VALUES ($1, 'error', 'pending_approval', $2)
+                """).execute(Tuple.of(managerId, reason)));
+        await(pool.preparedQuery("""
+                UPDATE managers SET auto_review_outcome = 'error', auto_reviewed_at = now()
+                 WHERE id = $1
+                """).execute(Tuple.of(managerId)));
+    }
+
+    /** A real verdict arriving after a pause row, which takes over the stamp. */
+    private void recordRealVerdict(long managerId, String verdict, String reason)
+            throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO manager_auto_reviews
+                    (manager_id, verdict, subject_status, reason, model, prompt_version,
+                     confidence)
+                VALUES ($1, $2, 'pending_approval', $3, 'claude-haiku-5-5', 4, 'high')
+                """).execute(Tuple.of(managerId, verdict, reason)));
+        await(pool.preparedQuery("""
+                UPDATE managers SET auto_review_outcome = 'approved', auto_reviewed_at = now()
+                 WHERE id = $1
+                """).execute(Tuple.of(managerId)));
     }
 
     // ── the hard gates, which the model never sees past ──────────────────────
@@ -880,6 +1097,11 @@ class ManagerAutoReviewIntegrationTest {
     private String outcomeOf(long id) throws Exception {
         return await(pool.preparedQuery("SELECT auto_review_outcome FROM managers WHERE id = $1")
             .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getString("auto_review_outcome")));
+    }
+
+    private long verdictCount(long id) throws Exception {
+        return await(pool.preparedQuery("SELECT count(*) AS n FROM manager_auto_reviews WHERE manager_id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getLong("n")));
     }
 
     private Object stampOf(long id) throws Exception {

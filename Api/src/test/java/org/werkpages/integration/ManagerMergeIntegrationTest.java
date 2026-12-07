@@ -58,6 +58,8 @@ class ManagerMergeIntegrationTest {
     static Pool pool;
     static ManagerMergeService merges;
     static org.werkpages.repository.UserRepository users;
+    /** For the selectable-employment assertions: what the rating form would actually offer. */
+    static org.werkpages.repository.ManagerRepository managers;
 
     long companyId;
     long survivor;
@@ -78,6 +80,7 @@ class ManagerMergeIntegrationTest {
             new PoolOptions().setMaxSize(6));
         merges = new ManagerMergeService(pool);
         users  = new org.werkpages.repository.UserRepository(pool);
+        managers = new org.werkpages.repository.ManagerRepository(pool);
     }
 
     @AfterAll
@@ -1744,6 +1747,411 @@ class ManagerMergeIntegrationTest {
                 + "WHERE kind = 'employment_status_dispute' AND resolved_at IS NULL "
                 + "AND role_id = $1").execute(Tuple.of(roleId))
             .map(rs -> rs.iterator().next().getInteger("c")));
+    }
+
+
+    // ── the headline employment, which lived only on the manager record ──────
+    //
+    // Reported by the user: "the merge tool in the admin panel does NOT keep different career
+    // histories - if a manager exists but has a different role/different company/title etc the
+    // merge does NOT keep both.. it discards one".
+    //
+    // career_history rows were never the problem: moveRoles carries every one of them across and
+    // planEquivalentRoles only ever retires a row it can PROVE is the same employment. The loss is
+    // upstream of that. A manager's CURRENT job is asserted by managers.company / managers.title /
+    // managers.company_id, and nothing writes it into career_history until somebody opens the
+    // career editor. So for a profile whose headline job was never materialised there is no row to
+    // move, the merge moves nothing, and marking the absorbed row merged_into drops that
+    // employment entirely. adoptMostRecentRole then reads career_history alone, so it cannot
+    // restore what was never written.
+
+    /**
+     * BOTH HEADLINE JOBS SURVIVE, AND NEITHER IS INVENTED.
+     *
+     * <p>Two profiles for one person at two different employers, each with its job only on the
+     * manager record. Before the fix the merge kept exactly one: the survivor's, because that is
+     * the row that happened to live on. The absorbed employer and title were gone from the
+     * database with no record that they had ever been asserted.
+     *
+     * <p>Asserts the two employments are BOTH in the person's history afterwards, that neither is
+     * superseded - they are two jobs, not two versions of one - and that no dates were invented.
+     * A headline says where somebody works, never since when, so {@code period_known} is false and
+     * the trajectory orders it by whatever is genuinely known.
+     */
+    @Test
+    void bothHeadlineEmploymentsSurviveAMerge() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        merge();
+
+        assertEquals(List.of("Globex | Depot Manager | accepted | import | period_known=false",
+                             "Halverson Logistics | Operations Lead | accepted | import | "
+                           + "period_known=false"),
+            historyOf(survivor),
+            "one person, two real employers: both employments are kept, neither supersedes the "
+          + "other, and neither is given a date nobody stated");
+    }
+
+    /**
+     * THE SAME JOB ASSERTED TWICE IS ONE JOB.
+     *
+     * <p>Two profiles for one person at the same employer under the same title - the ordinary
+     * duplicate, and the commonest merge there is. Materialising both headlines blindly would put
+     * the same job on the profile twice, and {@code career_unique_known_employment} would not stop
+     * it: that index covers only rows with a known period, and a headline never has one.
+     *
+     * <p>So the absorbed headline is written only when the employment is not already on the record
+     * for EITHER side of the merge. The pair is the right scope precisely because the admin has
+     * just declared these two rows to be one person.
+     */
+    @Test
+    void anIdenticalHeadlineIsNotWrittenTwice() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Halverson Logistics", "Operations Lead", companyId);
+
+        merge();
+
+        assertEquals(
+            List.of("Halverson Logistics | Operations Lead | accepted | import | "
+                  + "period_known=false"),
+            historyOf(survivor),
+            "the same employer and the same title asserted by both records is one employment, "
+          + "written once");
+    }
+
+    /**
+     * AN EMPLOYER NAMED BUT NOT LINKED IS STILL AN EMPLOYMENT TO PRESERVE.
+     *
+     * <p>{@code managers.company_id} is nullable and plenty of older rows carry employer TEXT with
+     * no link - the canonical materialisation helper refuses those outright, because
+     * {@code career_history.company_id} is NOT NULL and there is nothing to put in it.
+     *
+     * <p>A missing link is not the same as nothing to preserve. When the text names a company the
+     * platform already holds, the link is not a guess: {@code companies_name_ci} is UNIQUE on
+     * {@code LOWER(TRIM(name))}, so an exact case-insensitive match finds at most one row and
+     * there is no ambiguity to resolve. Matched on that key and nothing looser - no fuzzy
+     * matching, no domain guessing, no new company row.
+     */
+    @Test
+    void anUnlinkedEmployerResolvesToTheCompanyItNames() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadlineUnlinked(absorbed, "  globex  ", "Depot Manager");
+
+        merge();
+
+        assertEquals(List.of("Globex | Depot Manager | accepted | import | period_known=false",
+                             "Halverson Logistics | Operations Lead | accepted | import | "
+                           + "period_known=false"),
+            historyOf(survivor),
+            "the employer text named a company the platform holds, so the employment is kept and "
+          + "linked to it - trimmed and case-folded on companies_name_ci's own key");
+        assertEquals(globex, (long) companyIdOfRole(survivor, "Depot Manager"),
+            "and linked to THAT company, not a new one");
+    }
+
+    /**
+     * AN EMPLOYER THE PLATFORM DOES NOT HOLD REFUSES THE MERGE, AND CHANGES NOTHING.
+     *
+     * <p>The three wrong answers, and why each is worse than refusing:
+     *
+     * <ul>
+     *   <li><b>drop the employment</b> - the reported bug. The merge reports success and an
+     *       employment is gone;</li>
+     *   <li><b>create the company</b> - an unverified company row conjured out of one manager
+     *       record, which then appears in the public companies list and in search. The platform
+     *       has one company-creation path, {@code companyRepo.findOrCreate}, reached from the
+     *       manager-creation flows; a merge inventing its own is a second source of truth for
+     *       companies as well as a lie about verification;</li>
+     *   <li><b>write the row with a null company_id</b> - refused by the schema, and rightly.</li>
+     * </ul>
+     *
+     * <p>So it refuses, with a message that says which employer and what to do, and both profiles
+     * are left exactly as they were. The admin can create the company properly and merge again.
+     */
+    @Test
+    void anUnknownEmployerRefusesTheMergeAndLeavesBothProfilesAlone() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadlineUnlinked(absorbed, "Initech", "Depot Manager");
+
+        Exception refused = assertThrows(Exception.class, this::merge);
+        assertTrue(String.valueOf(refused.getMessage()).contains("Initech"),
+            "the refusal names the employer the admin has to deal with: " + refused.getMessage());
+
+        assertEquals("approved", statusOf(absorbed),
+            "REFUSED MEANS NOTHING HAPPENED. The absorbed profile is not retired");
+        assertNull(mergedIntoOf(absorbed), "and not pointed at the survivor");
+        assertEquals(List.of(), historyOf(survivor), "and no employment was written either");
+        assertEquals(0, mergeEventCount(), "and no merge event was recorded");
+    }
+
+    /**
+     * NOTHING TO PRESERVE IS NOT A REFUSAL.
+     *
+     * <p>An absorbed profile with no employer at all asserts no employment, so there is nothing to
+     * keep and nothing to refuse about. This is the case the refusal above must not swallow:
+     * reading "no company_id" as "refuse" would block every merge of a profile that never named an
+     * employer, which is a large and perfectly ordinary population.
+     */
+    @Test
+    void anAbsorbedProfileWithNoEmployerMergesNormally() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadlineUnlinked(absorbed, null, "Depot Manager");
+
+        merge();
+
+        assertEquals("rejected", statusOf(absorbed), "the merge went through");
+        assertEquals(
+            List.of("Halverson Logistics | Operations Lead | accepted | import | "
+                  + "period_known=false"),
+            historyOf(survivor),
+            "the survivor's own employment is preserved and nothing was invented for the other");
+    }
+
+    /**
+     * RETRY IDEMPOTENCY IS NOT EMPLOYMENT EQUIVALENCE, AND THEY ARE DECIDED SEPARATELY.
+     *
+     * <p>{@code mergeManagers} retries on deadlock, and an admin can press the button twice. A
+     * second run must add nothing - but "add nothing" must not be bought by declaring company and
+     * title sufficient proof of duplicate employment, because they are not: somebody can hold one
+     * title at one employer twice, having left and come back.
+     *
+     * <p>Two different questions, two different answers:
+     *
+     * <ul>
+     *   <li><b>is this manager record's assertion already written down?</b> company and title, and
+     *       that is all a headline carries. Asked only of a headline being materialised, which is
+     *       the whole of what {@code source = 'import'} marks;</li>
+     *   <li><b>are these two employment records the same employment?</b> company AND title AND
+     *       start day AND both periods known. Unchanged by this work, and the test below proves
+     *       it still refuses to fold a return.</li>
+     * </ul>
+     *
+     * <p>{@code source_ref} records which merge wrote the row, so the provenance survives and a
+     * retry can recognise its own prior work rather than inferring it.
+     */
+    @Test
+    void mergingTwiceWritesTheHeadlineEmploymentOnce() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        merge();
+        List<String> afterFirst = historyOf(survivor);
+
+        // The absorbed row is retired now, so a second press is the retry path rather than a
+        // second merge. It must be a no-op over employment.
+        await(pool.preparedQuery(
+                "UPDATE managers SET approval_status = 'approved', merged_into = NULL WHERE id = $1")
+            .execute(Tuple.of(absorbed)));
+        merge();
+
+        assertEquals(afterFirst, historyOf(survivor),
+            "a second merge of the same pair adds no employment and duplicates nothing");
+
+        List<String> refs = await(pool.preparedQuery(
+                "SELECT source_ref FROM career_history WHERE manager_id = $1 "
+              + "AND source_ref IS NOT NULL ORDER BY id").execute(Tuple.of(survivor))
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("source_ref")); return out; }));
+        assertEquals(2, refs.size(),
+            "both materialised rows name the merge that wrote them: " + refs);
+        assertTrue(refs.stream().allMatch(s -> s.startsWith("merge:")),
+            "and the provenance is readable rather than inferred: " + refs);
+    }
+
+    /**
+     * AND A RETURN IS STILL TWO EMPLOYMENTS.
+     *
+     * <p>The guard against the easy mistake above. Somebody is Night Supervisor at an employer,
+     * leaves, and is hired back into the same title. Two dated rows, same company, same title,
+     * different start days: NOT equivalent, and a merge must keep both.
+     *
+     * <p>This test would fail if the headline work had been implemented by widening
+     * {@code planEquivalentRoles} to company and title, which is the shortcut that would have made
+     * the duplicate-headline test above pass on its own.
+     */
+    @Test
+    void aReturnToTheSameTitleRemainsTwoEmployments() throws Exception {
+        insertRole(survivor, "Night Supervisor", "2016-01-01T00:00:00Z");
+        insertRole(absorbed, "Night Supervisor", "2021-04-01T00:00:00Z");
+
+        merge();
+
+        List<String> history = historyOf(survivor);
+        assertEquals(2, history.stream().filter(h -> h.contains("Night Supervisor")).count(),
+            "a title held twice at one employer on two different dates is two employments, and a "
+          + "merge may not fold them: " + history);
+        assertEquals(0, history.stream().filter(h -> h.contains("superseded")).count(),
+            "neither supersedes the other: " + history);
+    }
+
+    // ── helpers for the block above ──────────────────────────────────────────
+
+    /** The person's whole employment history, one readable line each, stable order. */
+    private List<String> historyOf(long managerId) throws Exception {
+        return await(pool.preparedQuery("""
+                SELECT company || ' | ' || title || ' | ' || state || ' | ' || source
+                     || ' | period_known=' || period_known
+                     || CASE WHEN superseded_by IS NULL THEN '' ELSE ' | superseded' END AS r
+                  FROM career_history WHERE manager_id = $1
+                 ORDER BY company, title, id
+                """).execute(Tuple.of(managerId))
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("r")); return out; }));
+    }
+
+    private void setHeadline(long managerId, String company, String title, long companyIdValue)
+            throws Exception {
+        await(pool.preparedQuery("""
+                UPDATE managers SET company = $2, title = $3, company_id = $4 WHERE id = $1
+                """).execute(Tuple.of(managerId, company, title, companyIdValue)));
+    }
+
+    /** Employer text with NO link, which is what the older rows actually look like. */
+    private void setHeadlineUnlinked(long managerId, String company, String title)
+            throws Exception {
+        await(pool.preparedQuery("""
+                UPDATE managers SET company = $2, title = $3, company_id = NULL WHERE id = $1
+                """).execute(Tuple.of(managerId, company == null ? "" : company, title)));
+    }
+
+    private Long companyIdOfRole(long managerId, String title) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT company_id FROM career_history WHERE manager_id = $1 AND title = $2")
+            .execute(Tuple.of(managerId, title))
+            .map(rs -> rs.iterator().next().getLong("company_id")));
+    }
+
+    private int mergeEventCount() throws Exception {
+        return await(pool.query("SELECT count(*)::int AS c FROM manager_merge_events").execute()
+            .map(rs -> rs.iterator().next().getInteger("c")));
+    }
+
+
+    // ── what a contributor is offered to rate, before and after a merge ──────
+    //
+    // The level that matters for "did the merge duplicate a job": findSelectableEmployments is
+    // what the rating form draws. It is a UNION of the career_history rows AND a synthetic row for
+    // the manager record's own job when no career row represents it - guarded by exactly the test
+    // EmploymentMaterialisation uses (company_id IS NOT DISTINCT FROM, normalise_title, state in
+    // proposed/accepted). So materialising a headline REPLACES the synthetic row with a real one
+    // and the offer is unchanged, which is the invariant these three tests hold.
+
+    /**
+     * AN ORDINARY DUPLICATE MERGE OFFERS ONE JOB, NOT TWO.
+     *
+     * <p>The commonest merge there is: two profiles for one person at the same employer under the
+     * same title, each with the job only on its manager record. Both headlines materialised
+     * blindly would put that one job on the rating form twice, and
+     * {@code career_unique_known_employment} would NOT catch it - that index covers only rows with
+     * a known period, and a headline never has one.
+     *
+     * <p><b>{@code source_ref} does not help here and is not meant to.</b> It proves which merge
+     * wrote a row, which is retry identity; it says nothing about whether two rows are the same
+     * job. The suppression is a separate rule: the absorbed headline is written only when the
+     * employment is not already on the record for either side of the merge.
+     */
+    @Test
+    void anOrdinaryDuplicateMergeOffersTheJobOnce() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Halverson Logistics", "Operations Lead", companyId);
+
+        assertEquals(List.of("Halverson Logistics | Operations Lead"), selectableJobs(survivor),
+            "fixture: before the merge the form offers the headline as a synthetic row");
+
+        merge();
+
+        assertEquals(List.of("Halverson Logistics | Operations Lead"), selectableJobs(survivor),
+            "and after it, exactly the same one job - now a real career row rather than a "
+          + "synthetic one, which is the point: materialising must not change what is offered");
+        assertEquals(1, await(pool.preparedQuery(
+                "SELECT count(*)::int AS c FROM career_history WHERE manager_id = $1")
+            .execute(Tuple.of(survivor)).map(rs -> rs.iterator().next().getInteger("c"))).intValue(),
+            "one row underneath it too, so nothing is hidden from the trajectory either");
+    }
+
+    /**
+     * DISTINCT EMPLOYMENT ASSERTIONS ARE BOTH OFFERED.
+     *
+     * <p>The case the suppression above must not swallow. Two profiles, two different employers,
+     * each job only on its manager record. Afterwards the person has two jobs and a contributor
+     * can rate either, because they are two jobs.
+     */
+    @Test
+    void distinctHeadlineAssertionsAreBothOffered() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        merge();
+
+        assertEquals(List.of("Globex | Depot Manager",
+                             "Halverson Logistics | Operations Lead"),
+            selectableJobs(survivor),
+            "one person, two real employers, two things a contributor may rate");
+    }
+
+    /**
+     * AN UNCERTAIN ASSERTION IS KEPT UNCERTAIN, AND KEPT.
+     *
+     * <p>The hard middle case, and the one where guessing is most tempting. The survivor holds a
+     * DATED employment at an employer under a title; the absorbed profile's record asserts the
+     * same employer and title with no dates at all. Is that the same job, or a return?
+     *
+     * <p><b>Nothing here can tell</b>, and the two wrong answers are a duplicate on the rating
+     * form and a destroyed employment. The product already has a rule for this and it is left
+     * alone: a headline is represented if the person has any proposed or accepted row at that
+     * employer under that title, so the undated assertion adds no second row - while
+     * {@code planEquivalentRoles}, which decides whether two EMPLOYMENT RECORDS are one, continues
+     * to require both periods known and therefore folds nothing.
+     *
+     * <p>So the dated row survives with its dates, its rating stays attributed to it, and no
+     * undated near-duplicate appears beside it. The information that was uncertain was never
+     * written down as certain in either direction.
+     */
+    @Test
+    void anUndatedHeadlineBesideADatedEmploymentAddsNothingAndDestroysNothing() throws Exception {
+        long dated = insertRole(survivor, "Night Supervisor", "2018-06-01T00:00:00Z");
+        UUID rater = insertUser("auth0|uncertain-rater");
+        long claim = insertClaimSelecting(survivor, "Night Supervisor", rater, dated);
+        resolveClaim(claim, dated);
+
+        /*
+          BOTH records assert that job. The survivor's headline matches its own dated row, which
+          is the ordinary state of a profile whose current job has dates; the absorbed record
+          asserts the same employer and title with no dates at all.
+        */
+        setHeadline(survivor,  "Halverson Logistics", "Night Supervisor", companyId);
+        setHeadline(absorbed, "Halverson Logistics", "Night Supervisor", companyId);
+
+        assertEquals(List.of("Halverson Logistics | Night Supervisor"), selectableJobs(survivor),
+            "fixture: one job on offer before the merge");
+
+        merge();
+
+        assertEquals(List.of("Halverson Logistics | Night Supervisor"), selectableJobs(survivor),
+            "the undated assertion does not become a second thing to rate beside the dated job");
+
+        Row row = roleRow(dated);
+        assertEquals("accepted", row.getString("state"), "and the dated employment is untouched");
+        assertNull(row.getLong("superseded_by"), "not superseded by anything");
+        assertEquals(dated, (long) await(pool.preparedQuery(
+                "SELECT resolved_role_id FROM role_claims WHERE id = $1").execute(Tuple.of(claim))
+            .map(rs -> rs.iterator().next().getLong("resolved_role_id"))),
+            "and the rating filed against it still points at it");
+    }
+
+    /** What the rating form would offer this person, one readable line each. */
+    private List<String> selectableJobs(long managerId) throws Exception {
+        return await(managers.findSelectableEmployments(List.of(managerId)).map(rs -> {
+            List<String> out = new ArrayList<>();
+            for (Row r : rs) out.add(r.getString("company") + " | " + r.getString("title"));
+            java.util.Collections.sort(out);
+            return out;
+        }));
     }
 
     private JsonObject merge() throws Exception {

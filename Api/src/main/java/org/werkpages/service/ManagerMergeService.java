@@ -168,6 +168,10 @@ public final class ManagerMergeService {
                     SELECT id FROM role_claims WHERE manager_id IN ($1, $2)
                      ORDER BY id FOR UPDATE
                     """).execute(Tuple.of(survivor, absorbed)))
+            // 3b. THE JOBS THAT LIVE ONLY ON THE MANAGER RECORDS, written down before the
+            //     plan is built so every step below treats them as ordinary employments.
+            //     Without this the merge dropped one of two different jobs entirely.
+            .compose(v -> materialiseHeadlineEmployments(conn, survivor, absorbed, n))
             .compose(v -> planEquivalentRoles(conn, survivor, absorbed))
             // 4. EVERY claim moves, resolved or not. An unresolved claim on the absorbed manager
             //    is still an assertion about that person, and that person is now the survivor.
@@ -445,6 +449,116 @@ public final class ManagerMergeService {
      * <p>A temp table rather than a CTE: four later statements read this mapping, and a CTE lives
      * for exactly one statement.
      */
+    /**
+     * Write down the jobs that live ONLY on the two manager records, before anything moves.
+     *
+     * <h2>The bug this closes</h2>
+     *
+     * <p>A manager's current job is asserted by {@code managers.company} / {@code managers.title} /
+     * {@code managers.company_id}, and nothing writes it into {@code career_history} until
+     * something materialises it. So for a profile whose job was never materialised there was no row
+     * for {@link #moveRoles} to move, the merge moved nothing, and marking the absorbed row
+     * {@code merged_into} dropped that employment with no record it had ever been asserted. The
+     * merge reported success. {@link #adoptMostRecentRole} reads {@code career_history} alone, so
+     * it cannot restore what was never written - and worse, when the absorbed side DID have a
+     * dated row, adopting it overwrote the survivor's own headline job, losing that one too.
+     *
+     * <p>Reported by the user as the merge keeping only one of two different roles.
+     *
+     * <h2>Why here, and why onto each manager's own row</h2>
+     *
+     * <p>Before {@link #planEquivalentRoles}, so these rows are ordinary employments by the time
+     * the plan is built and every later step treats them exactly as it treats any other: the
+     * absorbed one moves in {@link #moveRoles}, equivalence is judged by the same strict rule, and
+     * the headline follows whatever turns out to be most recent. Nothing downstream needs to know
+     * this ran, which is the point - a merge with a special case for headline employments would be
+     * a second set of rules to keep in step.
+     *
+     * <p>Each onto its OWN manager, not both onto the survivor, for the same reason. The absorbed
+     * row is a normal absorbed employment and gets moved by the normal machinery.
+     *
+     * <h2>And the absorbed side is scoped to the pair</h2>
+     *
+     * <p>The commonest merge is two profiles for one person at the SAME employer under the same
+     * title. Materialising both headlines blindly would put that one job on the profile twice, and
+     * {@code career_unique_known_employment} would not stop it: that index covers only rows with a
+     * known period, and a headline never has one. So the absorbed headline is written only when the
+     * employment is not already on the record for either side - the pair being the right scope
+     * precisely because an admin has just declared these two rows to be one person.
+     *
+     * <p>The survivor goes first and is scoped to itself, so the suppression is one-directional:
+     * the survivor's own job is always written, and it is the duplicate that is skipped.
+     */
+    /*
+      AND IT SAYS NOTHING ABOUT PRESENT EMPLOYMENT. StatusFromRecord.LEAVE_UNKNOWN: an admin
+      merging two profiles has said they are one person, not that the person still works
+      anywhere, and the only status basis available to a materialisation is 'moderator' stamped
+      now() - so asserting it would have the merge manufacture a fresh employment determination
+      on the admin's behalf, dated today, stronger than anything either profile carried.
+      aSupersededRolesStatusNoLongerCounts caught precisely that and was right to.
+    */
+    private Future<Void> materialiseHeadlineEmployments(SqlConnection conn, long survivor,
+                                                        long absorbed, Counts n) {
+        String sourceRef = "merge:" + n.eventId;
+        return requireResolvableEmployer(conn, survivor)
+            .compose(survivorEmployer -> requireResolvableEmployer(conn, absorbed)
+                .compose(absorbedEmployer ->
+                    EmploymentMaterialisation.write(conn, survivor, survivorEmployer,
+                            new long[] { survivor }, sourceRef,
+                            EmploymentMaterialisation.StatusFromRecord.LEAVE_UNKNOWN)
+                        .compose(survivorRow -> {
+                            if (survivorRow != null) n.headlinesMaterialised++;
+                            return EmploymentMaterialisation.write(conn, absorbed,
+                                    absorbedEmployer, new long[] { survivor, absorbed }, sourceRef,
+                                    EmploymentMaterialisation.StatusFromRecord.LEAVE_UNKNOWN);
+                        })
+                        .map(absorbedRow -> {
+                            if (absorbedRow != null) n.headlinesMaterialised++;
+                            return null;
+                        })));
+    }
+
+    /**
+     * The employer a manager record names, or a refusal that names it back.
+     *
+     * <p>Three outcomes, and the two that are not refusals matter as much as the one that is:
+     *
+     * <ul>
+     *   <li><b>linked, or resolvable from the text</b> - carry on. Resolution is an exact
+     *       case-insensitive match on {@code companies_name_ci}'s own key, which is UNIQUE, so
+     *       there is at most one candidate and nothing to disambiguate. No fuzzy matching;</li>
+     *   <li><b>no employer named at all</b> - carry on. There is no employment to preserve, so
+     *       there is nothing to refuse about. <b>This is the case the refusal must not swallow:</b>
+     *       reading "no company_id" as "refuse" would block every merge of a profile that never
+     *       named an employer, which is a large and entirely ordinary population;</li>
+     *   <li><b>named, and the platform does not hold it</b> - REFUSE, naming the employer and what
+     *       to do. The merge is one transaction, so refusing here leaves both profiles exactly as
+     *       they were, down to the merge event.</li>
+     * </ul>
+     *
+     * <p>It does not create the company. The platform has one company-creation path,
+     * {@code companyRepo.findOrCreate}, reached from the manager-creation flows; a merge inventing
+     * its own would be a second source of truth for companies, and the row would appear in the
+     * public companies list and in search having been verified by nobody. Refusing hands the admin
+     * a decision they can actually make - create the company properly, then merge - instead of
+     * quietly manufacturing a record or quietly dropping a job.
+     */
+    private Future<EmploymentMaterialisation.Employer> requireResolvableEmployer(
+            SqlConnection conn, long managerId) {
+        return EmploymentMaterialisation.resolveEmployer(conn, managerId).compose(resolved -> {
+            if (resolved instanceof EmploymentMaterialisation.Employer.Unknown unknown) {
+                return Future.failedFuture(new IllegalStateException(
+                    "This merge would lose an employment. Manager " + managerId + " records its "
+                  + "employer as \"" + unknown.namedText() + "\", and there is no company by that "
+                  + "name on the platform, so that job cannot be written into the career history "
+                  + "and the merge would silently discard it. Add \"" + unknown.namedText()
+                  + "\" as a company first, or correct the employer on that profile, then merge "
+                  + "again. Nothing has been changed."));
+            }
+            return Future.succeededFuture((EmploymentMaterialisation.Employer) resolved);
+        });
+    }
+
     private Future<Void> planEquivalentRoles(SqlConnection conn, long survivor, long absorbed) {
         return conn.query("""
                 CREATE TEMP TABLE role_plan (
@@ -1233,6 +1347,13 @@ public final class ManagerMergeService {
         int seedsRetired;
         /** Whether the survivor's own title and company moved to a newer employment. */
         boolean headlineUpdated;
+        /**
+         * Jobs that existed only on a manager record and are now in the career history.
+         *
+         * <p>Reported because it is the count an admin needs to sanity-check the merge they
+         * just ran: it is how many employments would have been lost before this existed.
+         */
+        int headlinesMaterialised;
 
         JsonObject toJson() {
             return new JsonObject()
@@ -1243,6 +1364,7 @@ public final class ManagerMergeService {
                 .put("moved",             ratingsMoved)
                 .put("parked",            ratingsHeld)
                 .put("headlineUpdated",   headlineUpdated)
+                .put("headlinesMaterialised", headlinesMaterialised)
                 .put("rolesMoved",        rolesMoved)
                 .put("rolesSuperseded",   rolesSuperseded)
                 .put("claimsMoved",       claimsMoved)

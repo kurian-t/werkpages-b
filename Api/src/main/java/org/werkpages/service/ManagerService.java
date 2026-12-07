@@ -5567,58 +5567,19 @@ public class ManagerService {
      * Write the employment the manager record already asserts, or return the one that is already
      * there.
      *
-     * <p>Idempotent on {@code career_unique_known_employment}'s shape: if two people open the
-     * editor at once, the second finds the row the first created rather than adding a duplicate.
-     * {@code source = 'import'} because the statement came from the manager record rather than
-     * from the person submitting now.
+     * <p>Delegates to {@link EmploymentMaterialisation}, which is the ONE implementation of
+     * "what does the manager record assert". The admin merge needs the same write - without it,
+     * merging two profiles whose jobs lived only on their manager records dropped one of the jobs -
+     * and two copies of this INSERT would be two answers to that question, drifting apart at the
+     * first fix to either. The employment-status grounding alone is enough reason: it is a CHECK
+     * that fires on insert, so a copy that lagged behind would fail at runtime rather than at
+     * compile time.
+     *
+     * <p>Behaviour here is unchanged, including the refusal when the record carries no
+     * {@code company_id}.
      */
     private Future<Row> materialiseManagerRecordEmployment(SqlConnection tx, long managerId) {
-        return tx.preparedQuery("""
-                WITH existing AS (
-                    SELECT ch.* FROM career_history ch, managers m
-                     WHERE m.id = $1 AND ch.manager_id = m.id
-                       AND ch.state IN ('accepted', 'proposed')
-                       AND ch.company_id IS NOT DISTINCT FROM m.company_id
-                       AND ch.title_key = normalise_title(m.title)
-                     LIMIT 1
-                ), created AS (
-                    INSERT INTO career_history
-                        (manager_id, company, company_id, title, period_known, state, source,
-                         employment_status, status_basis, status_as_of, status_resolved_at,
-                         declared_country, declared_state, declared_city,
-                         declared_precision, company_location_id, declared_source, declared_text)
-                    SELECT m.id, m.company, m.company_id, m.title, FALSE, 'accepted', 'import',
-                           CASE WHEN m.status = 'active' THEN 'ongoing' ELSE 'unknown' END,
-                           /*
-                             employment_status_is_grounded wants a basis, an as-of and a
-                             resolved-at for any status that is not 'unknown', and it is a CHECK,
-                             so it fires on THIS insert - setting them afterwards is too late.
-                             'moderator' rather than 'contributor_claim', which
-                             employment_status_claim_basis_pairs would require a claim row for.
-                           */
-                           CASE WHEN m.status = 'active' THEN 'moderator' ELSE NULL END,
-                           CASE WHEN m.status = 'active' THEN now()       ELSE NULL END,
-                           CASE WHEN m.status = 'active' THEN now()       ELSE NULL END,
-                           m.declared_country, m.declared_state, m.declared_city,
-                           m.declared_precision, m.company_location_id, m.declared_source,
-                           m.declared_text
-                      FROM managers m
-                     WHERE m.id = $1
-                       AND m.company_id IS NOT NULL
-                       AND NOT EXISTS (SELECT 1 FROM existing)
-                    RETURNING *
-                )
-                SELECT * FROM existing UNION ALL SELECT * FROM created
-                """)
-            .execute(Tuple.of(managerId))
-            .compose(rs -> {
-                if (!rs.iterator().hasNext()) {
-                    return Future.failedFuture(ServiceException.badRequest(
-                        "This manager has no company on record, so its current position cannot be "
-                        + "written down yet. Add the position instead."));
-                }
-                return Future.succeededFuture(rs.iterator().next());
-            });
+        return EmploymentMaterialisation.forCareerEditor(tx, managerId);
     }
 
     /**

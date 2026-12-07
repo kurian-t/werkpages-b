@@ -438,11 +438,104 @@ class CandidateDecisionEngineTest {
 
     // ── fixtures ────────────────────────────────────────────────────────────
 
+    /**
+     * A CANDIDATE WITH NO COUNTRY IS NOT PUBLISHABLE, however good its evidence.
+     *
+     * <p>The direct case for the precondition the shared {@link #fields} helper now satisfies.
+     * Same fixture as {@link #theDefaultPolicyPublishesWhatIsFindable} in every other respect -
+     * the same validated evidence row, the same confidences - so the only difference under test is
+     * the missing field.
+     *
+     * <p>Country cannot be defaulted the way a title can: there is no country that is true of
+     * every manager, and no snippet may supply one, because a snippet may CONFIRM a supplied fact
+     * and never supply it. So the only honest outcome is that a person decides.
+     */
+    @Test
+    void aMissingCountryIsNotPublishable() {
+        Row supports = validEvidenceRow(5L, "alan smith@acme corp",
+            "Alan Smith, Manager at Acme Corp", "https://acme.example/team");
+        CandidateDecisionEngine.Input input = input(
+            fields("Alan Smith", "Acme Corp", "Manager", null),
+            confidences("high", "high", "high", "low", "high"),
+            List.of(), List.of(supports), true, null, true, true, null);
+
+        CandidateDecisionEngine.Outcome out =
+            CandidateDecisionEngine.decide(input, PublicationPolicy.SOURCE_BACKED);
+
+        assertEquals(CandidateDecisionRepository.ACTION_DEFER, out.action(),
+            "no country means a person decides");
+
+        /*
+          AND THE COUNTRY IS WHAT STOPPED IT, proven by supplying one and changing nothing else.
+
+          Asserted this way round rather than by reading the refusal text, because
+          considerPublication returns null when a precondition is unmet and the unmet list does
+          not reach the deferral's reason - the candidate gets the generic "waits for evidence"
+          line. That is a real observability gap, reported separately; what it means here is that
+          grepping the reason would assert something this engine does not say.
+        */
+        CandidateDecisionEngine.Outcome withCountry = CandidateDecisionEngine.decide(
+            input(fields("Alan Smith", "Acme Corp", "Manager", "CA"),
+                  confidences("high", "high", "high", "low", "high"),
+                  List.of(), List.of(supports), true, null, true, true, null),
+            PublicationPolicy.SOURCE_BACKED);
+        assertEquals(CandidateDecisionRepository.ACTION_PUBLISH, withCountry.action(),
+            "the same candidate with the same evidence publishes once a country is supplied, so "
+          + "the country was the precondition and not something else");
+    }
+
+    /**
+     * A MISSING TITLE IS STILL PUBLISHABLE, and displays the fallback.
+     *
+     * <p>The counterpart, stated beside it because the asymmetry is the point: "Manager" is true
+     * of every manager on the site by construction, so a missing title costs nothing a real one
+     * would have bought - while there is no country that is true of everybody.
+     */
+    @Test
+    void aMissingTitleIsStillPublishable() {
+        Row supports = validEvidenceRow(5L, "alan smith@acme corp",
+            "Alan Smith works at Acme Corp", "https://acme.example/team");
+        CandidateDecisionEngine.Input input = input(
+            fields("Alan Smith", "Acme Corp", "", "CA"),
+            confidences("high", "high", "low", "low", "high"),
+            List.of(), List.of(supports), true, null, true, true, null);
+
+        CandidateDecisionEngine.Outcome out =
+            CandidateDecisionEngine.decide(input, PublicationPolicy.SOURCE_BACKED);
+
+        assertEquals(CandidateDecisionRepository.ACTION_PUBLISH, out.action(),
+            "a title nobody stated is not a reason to withhold somebody's profile - note the "
+          + "title confidence is LOW here, which used to block on its own: plausibility is a "
+          + "question about a STATED title and is vacuous when there is none. Reason: "
+          + out.reason());
+    }
+
+    /**
+     * The three fields every fixture names, plus a country.
+     *
+     * <p>Country was not here, and publication did not require one - so the pipeline could publish
+     * a profile with no country while every human path on the site requires one to add a manager.
+     * It was holding itself to a lower standard than the add form it feeds. Now that
+     * {@code considerPublication} requires it, a fixture without one is not a candidate anybody
+     * would have published; these tests are about evidence and policy, and a missing country was
+     * never what they were asserting.
+     *
+     * <p>{@link #aMissingCountryIsNotPublishable} covers the absence directly, so dropping it from
+     * the shared helper does not lose the case.
+     */
     private static JsonObject fields(String name, String company, String title) {
-        return new JsonObject()
+        return fields(name, company, title, "CA");
+    }
+
+    private static JsonObject fields(String name, String company, String title, String country) {
+        JsonObject out = new JsonObject()
             .put(F_NAME,    Field.of(name,    "observation:1", "test").toJson())
             .put(F_COMPANY, Field.of(company, "observation:1", "test").toJson())
             .put(F_TITLE,   Field.of(title,   "observation:1", "test").toJson());
+        if (country != null) {
+            out.put(F_COUNTRY, Field.of(country, "observation:1", "test").toJson());
+        }
+        return out;
     }
 
     private static Confidences confidences(String identity, String employment, String title,
