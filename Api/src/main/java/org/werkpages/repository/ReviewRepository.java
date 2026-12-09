@@ -334,18 +334,40 @@ public class ReviewRepository {
                        MIN(worked_from)             AS start_date,
                        MAX(worked_until)            AS end_date,
                        BOOL_OR(worked_until IS NULL) AS is_current,
-                       AVG(overall_rating)                    AS avg_rating,
-                       COUNT(*)                               AS review_count,
-                       AVG(communication_style)               AS communication_style,
-                       AVG(perceived_approachability)         AS perceived_approachability,
-                       AVG(perceived_clarity_of_expectations) AS perceived_clarity_of_expectations,
-                       AVG(feedback_style)                    AS feedback_style,
-                       AVG(perceived_supportiveness)          AS perceived_supportiveness,
-                       AVG(decision_making_style)             AS decision_making_style,
-                       AVG(organization_and_planning_style)   AS organization_and_planning_style,
-                       AVG(delegation_style)                  AS delegation_style,
-                       AVG(perceived_professional_demeanor)   AS perceived_professional_demeanor,
-                       AVG(overall_working_experience)        AS overall_working_experience,
+                       /*
+                         THE FIGURES COUNT PUBLISHED RATINGS ONLY, and the WHERE below does not.
+
+                         That difference is the whole point. The row set is deliberately wider
+                         than the public one - an author and an admin are served a held rating,
+                         because the segment it names has to be visible to them - and this one CTE
+                         both decides which segments exist AND computes what is printed beside
+                         them. So a held rating moved the average of the very role it named, for
+                         the one person guaranteed to look at the page straight after submitting
+                         and for every moderator. A held one-star rating pulled a 4.0 role to 2.5
+                         on their screen while a stranger reloading the same page saw 4.0.
+
+                         FILTER rather than a narrower WHERE: narrowing the WHERE would delete the
+                         segment for those two readers, which is a different bug with the same
+                         assertion passing. The author has to be able to see that their rating was
+                         received.
+
+                         The DATES are not filtered. MIN/MAX of worked_from, worked_until and
+                         manager_role_* describe which period the segment covers rather than how
+                         it was rated, and a segment that exists only because of a held rating
+                         still has to say when the job ran. Nothing derived from them is a score.
+                       */
+                       AVG(overall_rating) FILTER (WHERE disposition = 'live')                    AS avg_rating,
+                       COUNT(*)            FILTER (WHERE disposition = 'live')                    AS review_count,
+                       AVG(communication_style) FILTER (WHERE disposition = 'live')               AS communication_style,
+                       AVG(perceived_approachability) FILTER (WHERE disposition = 'live')         AS perceived_approachability,
+                       AVG(perceived_clarity_of_expectations) FILTER (WHERE disposition = 'live') AS perceived_clarity_of_expectations,
+                       AVG(feedback_style) FILTER (WHERE disposition = 'live')                    AS feedback_style,
+                       AVG(perceived_supportiveness) FILTER (WHERE disposition = 'live')          AS perceived_supportiveness,
+                       AVG(decision_making_style) FILTER (WHERE disposition = 'live')             AS decision_making_style,
+                       AVG(organization_and_planning_style) FILTER (WHERE disposition = 'live')   AS organization_and_planning_style,
+                       AVG(delegation_style) FILTER (WHERE disposition = 'live')                  AS delegation_style,
+                       AVG(perceived_professional_demeanor) FILTER (WHERE disposition = 'live')   AS perceived_professional_demeanor,
+                       AVG(overall_working_experience) FILTER (WHERE disposition = 'live')        AS overall_working_experience,
                        MIN(manager_role_start)                AS manager_role_start,
                        MAX(manager_role_end)                  AS manager_role_end
                   FROM reviews

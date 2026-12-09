@@ -500,8 +500,17 @@ public final class ManagerMergeService {
     private Future<Void> materialiseHeadlineEmployments(SqlConnection conn, long survivor,
                                                         long absorbed, Counts n) {
         String sourceRef = "merge:" + n.eventId;
-        return requireResolvableEmployer(conn, survivor)
-            .compose(survivorEmployer -> requireResolvableEmployer(conn, absorbed)
+        /*
+          ONLY THE ABSORBED SIDE CAN LOSE AN EMPLOYMENT, so only it can refuse.
+
+          A merge retires the absorbed manager row and keeps the survivor's. The survivor's
+          headline assertion therefore survives on its own row whatever happens here, and refusing
+          a merge because the SURVIVOR's employer text does not resolve blocks an operation that
+          was never going to lose anything. That is what it did: five pre-existing merge tests
+          broke, every one of them a pair at the same employer.
+        */
+        return employerFor(conn, survivor)
+            .compose(survivorEmployer -> requireResolvableEmployer(conn, absorbed, survivor)
                 .compose(absorbedEmployer ->
                     EmploymentMaterialisation.write(conn, survivor, survivorEmployer,
                             new long[] { survivor }, sourceRef,
@@ -543,20 +552,69 @@ public final class ManagerMergeService {
      * a decision they can actually make - create the company properly, then merge - instead of
      * quietly manufacturing a record or quietly dropping a job.
      */
+    private Future<EmploymentMaterialisation.Employer> employerFor(SqlConnection conn,
+                                                                   long managerId) {
+        return EmploymentMaterialisation.resolveEmployer(conn, managerId).map(resolved ->
+            resolved instanceof EmploymentMaterialisation.Employer e
+                ? e : EmploymentMaterialisation.Employer.NONE);
+    }
+
     private Future<EmploymentMaterialisation.Employer> requireResolvableEmployer(
-            SqlConnection conn, long managerId) {
+            SqlConnection conn, long managerId, long survivorId) {
         return EmploymentMaterialisation.resolveEmployer(conn, managerId).compose(resolved -> {
             if (resolved instanceof EmploymentMaterialisation.Employer.Unknown unknown) {
-                return Future.failedFuture(new IllegalStateException(
+                /*
+                  IS THERE ACTUALLY ANYTHING TO LOSE? Only refuse when the absorbed record asserts
+                  an employment the survivor does not already carry. Two profiles for one person at
+                  the SAME employer under the same title - the commonest merge there is - lose
+                  nothing when one is retired, because the survivor goes on asserting that job.
+                  Refusing those was over-reach, and the same refinement the association path
+                  needed.
+                */
+                return alreadyAssertedBySurvivor(conn, managerId, survivorId).compose(covered -> {
+                    if (Boolean.TRUE.equals(covered)) {
+                        return Future.succeededFuture(EmploymentMaterialisation.Employer.NONE);
+                    }
+                    return Future.<EmploymentMaterialisation.Employer>failedFuture(
+                        new IllegalStateException(
                     "This merge would lose an employment. Manager " + managerId + " records its "
                   + "employer as \"" + unknown.namedText() + "\", and there is no company by that "
                   + "name on the platform, so that job cannot be written into the career history "
                   + "and the merge would silently discard it. Add \"" + unknown.namedText()
                   + "\" as a company first, or correct the employer on that profile, then merge "
                   + "again. Nothing has been changed."));
+                });
             }
             return Future.succeededFuture((EmploymentMaterialisation.Employer) resolved);
         });
+    }
+
+    /**
+     * Whether the survivor already asserts the employment the absorbed record names.
+     *
+     * <p>Compared on the employer TEXT and the normalised title, because this is the case where
+     * neither side resolves to a companies row - there is no id to compare. Checks the survivor's
+     * own manager record and its career history, since either is enough for the employment to
+     * survive the merge.
+     */
+    private Future<Boolean> alreadyAssertedBySurvivor(SqlConnection conn, long absorbedId,
+                                                      long survivorId) {
+        return conn.preparedQuery("""
+                SELECT EXISTS (
+                    SELECT 1 FROM managers a, managers s
+                     WHERE a.id = $1 AND s.id = $2
+                       AND lower(btrim(coalesce(s.company,''))) = lower(btrim(coalesce(a.company,'')))
+                       AND normalise_title(s.title) = normalise_title(a.title)
+                ) OR EXISTS (
+                    SELECT 1 FROM managers a, career_history ch
+                     WHERE a.id = $1 AND ch.manager_id = $2
+                       AND ch.state IN ('proposed','accepted')
+                       AND lower(btrim(coalesce(ch.company,''))) = lower(btrim(coalesce(a.company,'')))
+                       AND ch.title_key = normalise_title(a.title)
+                ) AS covered
+                """)
+            .execute(Tuple.of(absorbedId, survivorId))
+            .map(rs -> rs.iterator().next().getBoolean("covered"));
     }
 
     private Future<Void> planEquivalentRoles(SqlConnection conn, long survivor, long absorbed) {

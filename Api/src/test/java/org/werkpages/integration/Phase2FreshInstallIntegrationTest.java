@@ -382,15 +382,14 @@ class Phase2FreshInstallIntegrationTest {
           both to a reader and to the admin merge that compares start_day.
         */
         /*
-          V130 adds the "AI processing" switch to platform_settings: the boolean, who last changed
-          it and when. A row rather than an environment variable, because an operator watching
-          spend needs to pause paid calls without a restart and have it survive the next one.
+          V134 clears the guessed logo snapshots that were outranking the company's own logo on
+          every manager profile, and keeps the rows it overwrote in managers_logo_snapshot_backup.
 
-          THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129 and now 130 during
-          this work, which is the test doing its job: the head is asserted so that a migration
-          added without being thought about shows up here.
+          THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129, 130 and now 134
+          during this work, which is the test doing its job: the head is asserted so that a
+          migration added without being thought about shows up here.
         */
-        assertEquals("130", await(pool.query("""
+        assertEquals("134", await(pool.query("""
                 SELECT version FROM flyway_schema_history
                  WHERE success AND version IS NOT NULL
                  ORDER BY installed_rank DESC LIMIT 1

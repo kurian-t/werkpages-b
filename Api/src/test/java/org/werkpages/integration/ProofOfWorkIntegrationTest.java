@@ -221,6 +221,69 @@ class ProofOfWorkIntegrationTest {
             "but its author can still see it");
     }
 
+    /**
+     * A HELD RATING MUST NOT MOVE THE AVERAGE ITS AUTHOR AND AN ADMIN SEE.
+     *
+     * <p>Reported from production: "when a rating is held, the average for that manager seems to
+     * still count the held rating, but it should not be counted until the rating is published."
+     *
+     * <p>The test above proves a held rating reaches no PUBLIC surface, and it passed throughout.
+     * This is the half it never asked. The career panel is served to an author and to an admin
+     * from a deliberately wider row set, because the segment itself has to be visible to them -
+     * and the one CTE that decides which segments exist also computes each role's average, its
+     * rating count and its ten category figures. So the held rating was averaged into the number
+     * printed beside the very role it named.
+     *
+     * <p>One held one-star rating pulled a 4.0 role to 2.5 on the screen of the person guaranteed
+     * to look at it straight after submitting, and on every moderator's. Reload as a stranger and
+     * it was 4.0 again, which is what made it look like a phantom rather than a bug.
+     *
+     * <p>The segment must still APPEAR for those two readers. Dropping the row outright would
+     * satisfy an assertion about the average while taking away the only place that tells an author
+     * their rating was received, so both halves are asserted.
+     */
+    @Test
+    void aHeldRatingIsNotCountedInTheCareerSegmentAverage() throws Exception {
+        long mgr = insertManager("Ingrid Falk", insertCompany("Rosedale Foundry"));
+
+        /*
+          Two people, because idx_reviews_user_manager_role_legacy stops one account rating the
+          same role twice - and because that is the reported shape anyway: somebody's rating is
+          published, somebody else's is waiting on verification.
+        */
+        insertReview(mgr, insertUser("auth0|pow-segment-published"));   // live, every score 4.0
+        UUID heldAuthor = insertUser("auth0|pow-segment-held");
+        rateAt(insertHeldReview(mgr, heldAuthor), new java.math.BigDecimal("1.0"));               // held, every score 1.0
+
+        org.werkpages.repository.ReviewRepository reviews =
+            new org.werkpages.repository.ReviewRepository(pool);
+
+        // Both reviews carry the same manager_company and manager_title, so they group into one
+        // segment and the held one can only show up by shifting that segment's figures.
+        assertSegmentCountsOnlyTheLiveRating(
+            await(reviews.findCareerSegmentsByManager(mgr, 20, 0)), "the public");
+        assertSegmentCountsOnlyTheLiveRating(
+            await(reviews.findCareerSegmentsByManager(mgr, 20, 0, heldAuthor, false)),
+            "the held rating\u0027s own author");
+        assertSegmentCountsOnlyTheLiveRating(
+            await(reviews.findCareerSegmentsByManager(mgr, 20, 0, null, true)), "an admin");
+    }
+
+    /** One segment, counting the live rating and nothing else. */
+    private void assertSegmentCountsOnlyTheLiveRating(io.vertx.sqlclient.RowSet<Row> segments,
+                                                      String who) {
+        assertEquals(1, segments.size(), who + " sees the role once");
+        Row seg = segments.iterator().next();
+
+        assertEquals(1L, seg.getLong("review_count"),
+            who + ": a held rating must not be counted");
+        assertEquals(0, new java.math.BigDecimal("4.0").compareTo(seg.getBigDecimal("avg_rating")),
+            who + ": the role's average counts published ratings only, so 4.0 and not 2.5");
+        assertEquals(0, new java.math.BigDecimal("4.0")
+                .compareTo(seg.getBigDecimal("communication_style")),
+            who + ": and so does every category figure beside it");
+    }
+
     @Test
     void aSoftDeletedLiveRatingIsNotPublished() throws Exception {
         // The view has to carry the whole publication predicate. Encoding half of it leaves every
@@ -1912,6 +1975,25 @@ class ProofOfWorkIntegrationTest {
                 """)
             .execute(Tuple.of(managerId, userId))
             .map(rows -> rows.iterator().next().getUUID("id")));
+    }
+
+    /** Sets every score on one rating, so a test can tell two ratings apart by their numbers. */
+    private void rateAt(UUID reviewId, java.math.BigDecimal score) throws Exception {
+        await(pool.preparedQuery("""
+                UPDATE reviews SET
+                    overall_rating = $2,
+                    communication_style = $2,
+                    perceived_approachability = $2,
+                    perceived_clarity_of_expectations = $2,
+                    feedback_style = $2,
+                    perceived_supportiveness = $2,
+                    decision_making_style = $2,
+                    organization_and_planning_style = $2,
+                    delegation_style = $2,
+                    perceived_professional_demeanor = $2,
+                    overall_working_experience = $2
+                 WHERE id = $1
+                """).execute(Tuple.of(reviewId, score)).mapEmpty());
     }
 
     private UUID insertHeldReview(long managerId, UUID userId) throws Exception {
