@@ -129,6 +129,12 @@ public class MaintenanceSweep {
 
     /** Optional: absent when no Brandfetch client id is configured. */
     private final BrandfetchClient brandfetch;
+
+    /**
+     * Only for the two out-of-sync repairs below, and null-safe for the same reason
+     * {@code brandfetch} is: every other step here must keep running without it.
+     */
+    private final io.vertx.sqlclient.Pool repairPool;
     /** Null unless wired by {@link #withAutoReview}, and absent is the normal case. */
     private ManagerAutoReviewService autoReview;
 
@@ -198,6 +204,23 @@ public class MaintenanceSweep {
                             ProofChallengeRepository proofChallengeRepo,
                             ConfidenceRepository confidenceRepo,
                             BrandfetchClient brandfetch) {
+        this(reviewRepo, managerRepo, companyRepo, proofChallengeRepo, confidenceRepo,
+             brandfetch, null);
+    }
+
+    /**
+     * With the pool the two held-rating repairs need.
+     *
+     * <p>Additive on purpose: every existing caller, the tests included, keeps working and simply
+     * skips the repairs.
+     */
+    public MaintenanceSweep(ReviewRepository reviewRepo, ManagerRepository managerRepo,
+                            CompanyRepository companyRepo,
+                            ProofChallengeRepository proofChallengeRepo,
+                            ConfidenceRepository confidenceRepo,
+                            BrandfetchClient brandfetch,
+                            io.vertx.sqlclient.Pool repairPool) {
+        this.repairPool = repairPool;
         this.brandfetch = brandfetch;
         this.reviewRepo         = reviewRepo;
         this.managerRepo        = managerRepo;
@@ -455,6 +478,32 @@ public class MaintenanceSweep {
                   to forget.
                 */
                 sweepDiscoveryMaintenance(),
+                /*
+                  THE HELD-RATING BACKLOG, self-healing because the gap existed for as long as
+                  role claims have, so the rows are already out there and no deployment fixes them
+                  by itself. Idempotent: after one pass nothing matches, which is what makes it
+                  safe on a daily clock.
+
+                  There is deliberately NO companion job holding live ratings that sit on
+                  managers the public cannot see, and the reason is narrower than it first looked.
+
+                  ROLE_AWARE_SUBMISSION_ENABLED IS TRUE IN PRODUCTION. Read that from the
+                  deployment, never from a document: this comment first said the flag was off,
+                  taken from CLAUDE.md, and that was wrong - which is the same rot CLAUDE.md
+                  itself warns about over the schema version. So a submission today goes through
+                  RoleAwareSubmissionService, which inserts its rating HELD, and a live rating on
+                  a pending manager is not the ordinary shape of a new submission.
+
+                  What makes the job unsafe anyway is the exclusion it would need: a
+                  platform_example is DELIBERATELY live on a manager that is not yet public - it
+                  is what the gated tile renders from - and the only such row a production-shaped
+                  query found was exactly that. Holding it would blank the tile. A live rating on
+                  a pending manager is also unreadable (the profile is not served) and uncounted
+                  (recalculate is not run for a pending manager), so there is no damage to undo.
+
+                  Left out pending a decision rather than written and disabled.
+                */
+                releaseApprovedButUnaccepted(),
                 resolveBrands()))
             .mapEmpty();
     }
@@ -855,6 +904,63 @@ public class MaintenanceSweep {
     }
 
     /** Soft-deleted reviews resurface as anonymous once their window has passed. */
+    /**
+     * APPROVED PROFILES WHOSE SUBMITTED EMPLOYMENT WAS NEVER ACCEPTED.
+     *
+     * <p>{@code applyApproval} now accepts it, so no new row can reach this state. Every row that
+     * is already in it was approved before that fix and has had the submitter's own rating held,
+     * and therefore absent from the manager's average, since the day it went live. Nothing else
+     * revisits them: release depended on an admin happening to work the proposed-employments tab
+     * for a profile that looked finished.
+     *
+     * <p>Runs the SAME code path as approval rather than a second implementation, so the repair
+     * cannot drift from the fix, and the database remains the only authority on publication.
+     */
+    private Future<Void> releaseApprovedButUnaccepted() {
+        if (repairPool == null) return Future.succeededFuture();
+        return repairPool.query("""
+                SELECT DISTINCT m.id
+                  FROM managers m
+                  JOIN career_history ch ON ch.manager_id = m.id AND ch.state = 'proposed'
+                  JOIN role_claims rc    ON rc.resolved_role_id = ch.id
+                  JOIN reviews r         ON r.claim_id = rc.id
+                 WHERE m.approval_status IN ('approved', 'ghost')
+                   AND r.disposition = 'held' AND r.deleted_at IS NULL
+                   AND m.submitted_by IS NOT NULL
+                   AND r.user_id = m.submitted_by
+                 ORDER BY m.id
+                """)
+            .execute()
+            .compose(rs -> {
+                java.util.List<Long> ids = new java.util.ArrayList<>();
+                for (io.vertx.sqlclient.Row r : rs) ids.add(r.getLong("id"));
+                Future<int[]> chain = Future.succeededFuture(new int[] { 0, 0 });
+                for (long managerId : ids) {
+                    chain = chain.compose(totals ->
+                        repairPool.withTransaction(tx ->
+                                SubmissionEmploymentRelease.inTransaction(tx, managerId))
+                            // One manager failing must not strand the rest: each is its own
+                            // transaction and its own decision.
+                            .otherwise(err -> {
+                                System.err.println("\u26a0 Held-rating repair failed for manager "
+                                    + managerId + ": " + err.getMessage());
+                                return SubmissionEmploymentRelease.Outcome.NOTHING;
+                            })
+                            .map(out -> new int[] {
+                                totals[0] + out.employmentsAccepted(),
+                                totals[1] + out.ratingsPublished() }));
+                }
+                return chain.onSuccess(t -> {
+                    if (t[0] > 0 || t[1] > 0) {
+                        System.out.println("\u2713 Held-rating repair: accepted " + t[0]
+                            + " submitted employment(s), published " + t[1] + " rating(s)");
+                    }
+                }).mapEmpty();
+            })
+            .otherwiseEmpty()
+            .mapEmpty();
+    }
+
     private Future<Void> restoreExpiredDeletions() {
         return reviewRepo.restoreExpiredDeletions()
             .onSuccess(n -> { if (n > 0) System.out.println("✓ Restored " + n + " anonymised review(s)"); })

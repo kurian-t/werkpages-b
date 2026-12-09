@@ -1382,8 +1382,10 @@ public final class ModerationService {
         return requireAdmin(auth0Id).compose(adminId -> db.withTransaction(tx -> tx
             .preparedQuery("""
                 SELECT r.id, r.manager_id, r.disposition, r.deleted_at,
-                       rating_role_is_publishable(r.id) AS ok
+                       rating_role_is_publishable(r.id) AS ok,
+                       m.approval_status
                   FROM reviews r
+                  JOIN managers m ON m.id = r.manager_id
                  WHERE r.id = $1
                  FOR UPDATE OF r
                 """)
@@ -1407,6 +1409,30 @@ public final class ModerationService {
                     return Future.failedFuture(ServiceException.conflict(
                         "That rating cannot be published yet. Something is still holding it; "
                       + "the held-ratings list says what."));
+                }
+                /*
+                  THE MANAGER HAS TO BE ON THE SITE FIRST.
+
+                  rating_role_is_publishable answers one question - is the EMPLOYMENT settled - and
+                  deliberately says nothing about the manager row. So this queue listed the held
+                  rating of every pending manager (its WHERE is disposition plus deleted_at, with
+                  no approval filter), and pressing Publish succeeded: the rating went live and
+                  recalculate wrote overall_rating and reviews_count onto a pending_approval row,
+                  which is exactly what the add-manager path's own comment forbids - "pending
+                  managers must NOT have a cached rating".
+                  The rating would not have been publicly visible either, because getManagerById
+                  refuses to serve a pending row, so the only effect was a cached average on a
+                  profile nobody could read.
+
+                  Approve the manager instead: that accepts the submitted employment and releases
+                  this rating through SubmissionEmploymentRelease, which is the one decision rather
+                  than two.
+                */
+                String approval = row.getString("approval_status");
+                if (!"approved".equals(approval) && !"ghost".equals(approval)) {
+                    return Future.failedFuture(ServiceException.conflict(
+                        "That manager is not on the site yet (" + approval + "). Approve the "
+                      + "manager first; that releases this rating."));
                 }
                 long managerId = row.getLong("manager_id");
                 return dispositions.set(tx, reviewId, "live")
@@ -2085,6 +2111,15 @@ public final class ModerationService {
      * <p>Both routes again: a withdrawn rating waiting on this employment is released by accepting
      * it just as a claimed one is, and {@code rating_role_is_publishable} already knows how to
      * answer for either.
+     *
+     * <p><b>And the manager has to be on the site.</b> {@code rating_role_is_publishable} answers
+     * one question - is the employment settled - and says nothing about the manager row, by
+     * design: it backs deferred constraints that must not start failing because a profile was
+     * sent back to the queue. So the second half of the rule lives here, in the three release
+     * paths and in {@code publishHeldRating}. Without it, accepting an employment on a manager
+     * still awaiting approval published their rating onto a profile nobody can read, and
+     * {@code recalculate} then wrote a cached average onto a {@code pending_approval} row.
+     * Approval is what releases those, through {@code SubmissionEmploymentRelease}.
      */
     private Future<Integer> releasePublishableRatings(SqlConnection tx, long roleId) {
         return tx.preparedQuery("""
@@ -2094,6 +2129,9 @@ public final class ModerationService {
                         OR r.withdrawn_role_id = $1)
                    AND r.disposition = 'held' AND r.deleted_at IS NULL
                    AND rating_role_is_publishable(r.id)
+                   AND EXISTS (SELECT 1 FROM managers m
+                                WHERE m.id = r.manager_id
+                                  AND m.approval_status IN ('approved','ghost'))
                  ORDER BY r.id
                 """).execute(Tuple.of(roleId))
             .compose(rs -> publishAll(tx, idsOf(rs)));
@@ -2105,6 +2143,9 @@ public final class ModerationService {
                  WHERE r.claim_id = $1
                    AND r.disposition = 'held' AND r.deleted_at IS NULL
                    AND rating_role_is_publishable(r.id)
+                   AND EXISTS (SELECT 1 FROM managers m
+                                WHERE m.id = r.manager_id
+                                  AND m.approval_status IN ('approved','ghost'))
                  ORDER BY r.id
                 """).execute(Tuple.of(claimId))
             .compose(rs -> publishAll(tx, idsOf(rs)));
@@ -2113,8 +2154,15 @@ public final class ModerationService {
     /** After a conflict closes: what moved, and what is still waiting on something else. */
     private Future<JsonObject> releaseRatingsForConflict(SqlConnection tx, long conflictId) {
         return tx.preparedQuery("""
-                SELECT r.id, rating_role_is_publishable(r.id) AS ok
+                SELECT r.id,
+                       -- BOTH questions. rating_role_is_publishable answers only whether the
+                       -- EMPLOYMENT is settled; a rating must also belong to a manager the public
+                       -- can see, or resolving a conflict publishes it onto a profile that is not
+                       -- served and writes a cached average onto a pending row.
+                       (rating_role_is_publishable(r.id)
+                        AND m.approval_status IN ('approved','ghost')) AS ok
                   FROM reviews r
+                  JOIN managers m ON m.id = r.manager_id
                   JOIN role_conflict_claims rcc ON rcc.claim_id = r.claim_id
                  WHERE rcc.conflict_id = $1 AND rcc.role = 'subject'
                    AND r.disposition = 'held' AND r.deleted_at IS NULL

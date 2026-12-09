@@ -172,7 +172,81 @@ class AdminPendingQueueReviewsIntegrationTest {
         assertTrue(reviews.isEmpty(), "a manager with no ratings carries an empty list");
     }
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
+    /**
+     * THE LEGACY ADD PATH IS UNTOUCHED BY THE RELEASE STEP.
+     *
+     * <p>Approval now accepts the employment a submission asserted and releases the rating that was
+     * waiting on it. That matters for role-aware submissions. It must change NOTHING here, and
+     * this test exists because the first version of that fix was written on a false premise.
+     *
+     * <p><b>The flag is TRUE in production</b>, so the role-aware path owns new submissions and
+     * the case above is live, not hypothetical. This test covers what the legacy path still does
+     * wherever it is reached: it creates no role claim and no proposed employment at all, leaving
+     * the rating
+     * {@code live} on a {@code pending_approval} manager. Nothing is held, so there is nothing to
+     * release, and the only correct behaviour is to leave the rating exactly as it was and let the
+     * recalculation count it once the profile is live.
+     *
+     * <p>Asserted before and after, because a release step that reached too far would show up here
+     * first - and the version that asked only {@code rating_role_is_publishable} did exactly that:
+     * it answers TRUE for a legacy rating.
+     */
+    @Test
+    void approvingALegacySubmissionLeavesItsRatingAloneAndCountsIt() throws Exception {
+        String adminAuth0 = insertUser("auth0|queue-admin-legacy", "QueueAdminLegacy");
+        makeAdmin(adminAuth0);
+
+        long managerId = createPending("auth0|sub-legacy", "SubLegacy",
+                                       "Legacy Pending", "LegacyCo", "Director");
+
+        assertEquals("live", soleRatingDisposition(managerId),
+            "the legacy add path leaves its rating live from the start: no claim, no proposed "
+          + "employment, nothing held. If this ever changes, the release step's scope has to be "
+          + "revisited with it.");
+        assertEquals(1, roleCount(managerId),
+            "it does record the employment as a career_history row");
+        assertEquals(0, claimCount(managerId),
+            "but no ROLE CLAIM, and that is why nothing is held: rating_role_is_publishable only "
+          + "demands an accepted employment of a CLAIMED rating, and this one has no claim. So "
+          + "approval finds no submitted employment to accept, which is correct rather than a gap.");
+
+        await(adminService.approvePendingManager(adminAuth0, managerId, null));
+
+        assertEquals("live", soleRatingDisposition(managerId),
+            "still live, and never touched");
+
+        Row cached = await(pool.preparedQuery(
+                "SELECT reviews_count, overall_rating FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId)).map(rs -> rs.iterator().next()));
+        assertEquals(1, (int) cached.getInteger("reviews_count"),
+            "and counted once the profile is live, which is the recalculation approval already did");
+        assertNotNull(cached.getBigDecimal("overall_rating"));
+    }
+
+    /** The disposition of the one rating this manager has, named so a failure reads plainly. */
+    private String soleRatingDisposition(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT disposition FROM reviews WHERE manager_id = $1 AND deleted_at IS NULL")
+            .execute(Tuple.of(managerId)).map(rs -> {
+                assertEquals(1, rs.size(), "this fixture has exactly one rating");
+                return rs.iterator().next().getString("disposition");
+            }));
+    }
+
+    /** How many employments this manager has on record at all. */
+    private int roleCount(long managerId) throws Exception {
+        return await(pool.preparedQuery("SELECT count(*) AS c FROM career_history WHERE manager_id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getInteger("c")));
+    }
+
+    /** How many of this manager's ratings are claimed against an employment. */
+    private int claimCount(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT count(*) AS c FROM reviews WHERE manager_id = $1 AND claim_id IS NOT NULL")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getInteger("c")));
+    }
 
     private long createPending(String auth0Id, String username,
                                String name, String company, String title) throws Exception {

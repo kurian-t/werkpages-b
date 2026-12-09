@@ -1921,6 +1921,119 @@ class ModerationIntegrationTest {
             moderation.reopenRejectedEmployment(ordinaryAuth0, role, "no")));
     }
 
+    /**
+     * A RATING MUST NOT GO LIVE ON A MANAGER THE PUBLIC CANNOT SEE.
+     *
+     * <p>Found by asking whether a pending manager's rating can sit in the held-ratings queue. It
+     * can, and the queue listed it: that query filters on disposition and {@code deleted_at} and
+     * joins {@code managers} without looking at {@code approval_status}. Pressing Publish then
+     * succeeded, because {@code rating_role_is_publishable} answers one question - is the
+     * EMPLOYMENT settled - and says nothing about the manager row.
+     *
+     * <p>The consequence was not a leak of readable content: {@code getManagerById} refuses to
+     * serve a pending profile, so nobody could read the rating. It was that {@code recalculate}
+     * wrote {@code overall_rating} and {@code reviews_count} onto a {@code pending_approval} row,
+     * which the add-manager path's own comment forbids in as many words.
+     *
+     * <p>{@code acceptEmployment} is tested as well as {@code publishHeldRating}, because it
+     * releases ratings too and the first version of this fix guarded only the second. One rule,
+     * both doors.
+     */
+    @Test
+    void neitherAcceptingAnEmploymentNorPublishingDirectlyGoesLiveOnAPendingManager()
+            throws Exception {
+        RoleAwareSubmissionService.Outcome out = await(submissions.submit(
+            proposal("Depot Supervisor", LocalDate.parse("2023-03-01"), contributor)));
+
+        // Send the profile back to the queue. The employment question is untouched by this, which
+        // is the point: everything the database checks still says yes.
+        await(pool.preparedQuery("UPDATE managers SET approval_status = 'pending_approval' WHERE id = $1")
+            .execute(Tuple.of(managerId)));
+
+        await(moderation.acceptEmployment(adminAuth0, out.roleId()));
+        assertEquals("held", dispositionOf(out.reviewId()),
+            "accepting the employment settles the employment; it does not put the rating on a "
+          + "profile the site will not serve");
+
+        ServiceException refusal = refused(() ->
+            await(moderation.publishHeldRating(adminAuth0, out.reviewId())));
+        assertEquals(409, refusal.getStatusCode());
+        assertTrue(refusal.getMessage().contains("not on the site yet"), refusal.getMessage());
+        assertEquals("held", dispositionOf(out.reviewId()), "and it is still held");
+
+        /*
+          AND THE MANAGER'S STATUS IS WHAT REFUSED IT, proven by changing only that and watching
+          the same rating publish. Asserted this way round rather than by reading the message,
+          because a message can be right while the predicate behind it is wrong.
+        */
+        await(pool.preparedQuery("UPDATE managers SET approval_status = 'approved' WHERE id = $1")
+            .execute(Tuple.of(managerId)));
+        await(moderation.publishHeldRating(adminAuth0, out.reviewId()));
+        assertEquals("live", dispositionOf(out.reviewId()));
+    }
+
+    /**
+     * APPROVAL IS WHAT RELEASES THE RATING THAT CAME WITH THE SUBMISSION.
+     *
+     * <p>The other half of the rule above. Holding a rating until its manager is on the site is
+     * only correct if something releases it when the manager gets there, and the only honest place
+     * is approval: the manager row's company and title come from that submission, so publishing
+     * them while leaving the employment proposed records one decision two incompatible ways.
+     *
+     * <p><b>And a proof-of-work hold is NOT released.</b> That is the condition whose absence
+     * would have made this a security regression rather than a fix: a rating held because the
+     * author appears to be rating a public figure has nothing to do with the employment, and
+     * {@code rating_role_is_publishable} answers TRUE for it. Approving a profile is not proof
+     * that somebody worked there.
+     */
+    @Test
+    void approvingTheManagerAcceptsTheSubmittedEmploymentAndReleasesItsRatingOnly()
+            throws Exception {
+        RoleAwareSubmissionService.Outcome out = await(submissions.submit(
+            proposal("Depot Supervisor", LocalDate.parse("2023-03-01"), contributor)));
+        await(pool.preparedQuery("UPDATE managers SET approval_status = 'pending_approval', "
+                                 + "submitted_by = $2 WHERE id = $1")
+            .execute(Tuple.of(managerId, contributor)));
+
+        assertEquals("held", dispositionOf(out.reviewId()));
+        assertEquals("proposed", roleState(out.roleId()));
+
+        // What approval does, on the manager now being live. applyApproval delegates to exactly
+        // this, which is why the scope rules live here rather than in AdminService.
+        await(pool.preparedQuery("UPDATE managers SET approval_status = 'approved' WHERE id = $1")
+            .execute(Tuple.of(managerId)));
+        org.werkpages.service.SubmissionEmploymentRelease.Outcome released =
+            await(org.werkpages.service.SubmissionEmploymentRelease.onApproval(pool, managerId));
+
+        assertEquals(1, released.employmentsAccepted());
+        assertEquals(1, released.ratingsPublished());
+        assertEquals("accepted", roleState(out.roleId()));
+        assertEquals("live", dispositionOf(out.reviewId()));
+    }
+
+    /** The same approval, with a proof challenge open against the rating: the hold stands. */
+    @Test
+    void approvingTheManagerDoesNotReleaseARatingHeldForProofOfWork() throws Exception {
+        RoleAwareSubmissionService.Outcome out = await(submissions.submit(
+            proposal("Depot Supervisor", LocalDate.parse("2023-03-01"), contributor)));
+        await(pool.preparedQuery("UPDATE managers SET submitted_by = $2 WHERE id = $1")
+            .execute(Tuple.of(managerId, contributor)));
+        await(pool.preparedQuery("""
+                INSERT INTO manager_proof_challenges(user_id, manager_id, review_id, reason, status)
+                VALUES ($1, $2, $3, 'high_profile', 'open')
+                """).execute(Tuple.of(contributor, managerId, out.reviewId())));
+
+        org.werkpages.service.SubmissionEmploymentRelease.Outcome released =
+            await(org.werkpages.service.SubmissionEmploymentRelease.onApproval(pool, managerId));
+
+        assertEquals(1, released.employmentsAccepted(),
+            "the employment is still accepted: that question is settled by the approval");
+        assertEquals(0, released.ratingsPublished(),
+            "but the rating stays held, because the contribution gate is not a question about "
+          + "the employment and approving a profile is not proof of having worked there");
+        assertEquals("held", dispositionOf(out.reviewId()));
+    }
+
     // ── helpers ─────────────────────────────────────────────────────────────
 
     private void assertForbidden(ThrowingRunnable body) {
@@ -2188,6 +2301,11 @@ class ModerationIntegrationTest {
     private Row managerRow(long id) throws Exception {
         return await(pool.preparedQuery("SELECT * FROM managers WHERE id = $1")
             .execute(Tuple.of(id)).map(rs -> rs.iterator().next()));
+    }
+
+    private String roleState(long roleId) throws Exception {
+        return await(pool.preparedQuery("SELECT state FROM career_history WHERE id = $1")
+            .execute(Tuple.of(roleId)).map(rs -> rs.iterator().next().getString("state")));
     }
 
     private String dispositionOf(UUID id) throws Exception {

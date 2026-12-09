@@ -641,7 +641,26 @@ public class AdminService {
                 */
                 managerRepo.deleteFakeManagerInBackground();
 
-                Future<Void> recalculated = reslugged.compose(v -> managerRepo.recalculate(managerId));
+                /*
+                  THE EMPLOYMENT THIS SUBMISSION ASSERTED, ACCEPTED HERE, BEFORE THE RECALCULATION.
+
+                  Adding a manager leaves a proposed career_history row and a held rating claimed
+                  against it. This step accepted nothing, so an approved profile went live with its
+                  employment still proposed and its own rating still held - and recalculate counts
+                  live ratings, so the manager published showing no rating at all while the
+                  submitter was notified that their profile was approved.
+
+                  Before the recalculation and not after: recalculate is what writes
+                  overall_rating and reviews_count, and the V89 trigger carries those into
+                  company_stats_live. Releasing afterwards would leave the rating public and absent
+                  from every figure above it until some unrelated write happened to recalculate.
+
+                  Scope and authority both live in SubmissionEmploymentRelease: only the
+                  submitter's own asserted employment, and the database decides publication.
+                */
+                Future<SubmissionEmploymentRelease.Outcome> released = reslugged.compose(v ->
+                    SubmissionEmploymentRelease.onApproval(db, managerId));
+                Future<Void> recalculated = released.compose(v -> managerRepo.recalculate(managerId));
                 JsonObject ok = new JsonObject()
                     .put("success", true)
                     .put("message", "Manager approved")

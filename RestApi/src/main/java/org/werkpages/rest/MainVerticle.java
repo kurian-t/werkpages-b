@@ -232,7 +232,13 @@ public class MainVerticle extends AbstractVerticle {
                           it does today, and never delays or fails the boot.
                         */
                         managerService.startLocationCorpus();
-                        AdminService        adminService   = new AdminService(userRepo, managerRepo, reviewRepo, editRepo, notifRepo, companyRepo, mergeSuggestionsRepo, Database.getClient());
+                        AdminService        adminService   = new AdminService(userRepo, managerRepo, reviewRepo, editRepo, notifRepo, companyRepo, mergeSuggestionsRepo,
+                                             // getPool(), not getClient(): approval now opens a
+                                             // transaction to accept the submitted employment and
+                                             // release the rating that was waiting on it, and
+                                             // getClient hides the pool by design. A Pool is a
+                                             // SqlClient, so every other query here is unchanged.
+                                             Database.getPool());
                         NotificationService notifService   = new NotificationService(userRepo, notifRepo);
                         // adminService, because the report QUEUE is admin-only. Built without it
                         // the submit path still works and every queue call answers 403, which is
@@ -432,7 +438,12 @@ public class MainVerticle extends AbstractVerticle {
 
                         MaintenanceSweep maintenanceSweep = new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
                                              proofChallengeRepo, confidenceRepo,
-                                             new BrandfetchClient(vertx, brandfetchClientId))
+                                             new BrandfetchClient(vertx, brandfetchClientId),
+                                             // The pool the two held-rating repairs open their
+                                             // transactions on. Database.getPool(), not getClient():
+                                             // getClient hides the pool by design and a repair that
+                                             // publishes a rating has to be one transaction.
+                                             Database.getPool())
                             .withResolver(new DomainResolver(vertx,
                                 System.getenv("LOGODEV_SECRET_KEY"), brandfetchClientId))
                             // Withdrawn workplace ratings resurface anonymous on the same
