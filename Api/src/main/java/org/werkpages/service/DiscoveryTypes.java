@@ -146,6 +146,22 @@ public final class DiscoveryTypes {
             return engineMayWrite() || this == ADMIN_LOCKED;
         }
 
+        /**
+         * Whether a decision has already been made about this candidate.
+         *
+         * <p>The exact complement of {@link #open()}: {@code approved},
+         * {@code resolved_against_existing}, {@code combined}, {@code dismissed} and
+         * {@code expired}. A second closing decision on one of these does not change an outcome,
+         * it falsifies the record of the first - "aged out" becomes "an admin threw it away", or
+         * "published" becomes "dismissed" while the profile it published is still serving.
+         *
+         * <p>{@code admin_locked} is deliberately NOT closed. It is a handover, not an outcome,
+         * and the whole point of holding a candidate is to decide it afterwards.
+         */
+        public boolean closed() {
+            return !open();
+        }
+
         /** The actionable admin queue, which is deliberately NOT every unfinished candidate. */
         public boolean needsAPerson() {
             return this == NEEDS_ADMIN_REVIEW || this == ADMIN_LOCKED;

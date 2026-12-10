@@ -1974,14 +1974,121 @@ public class ManagerDiscoveryService {
      * </ul>
      */
     public Future<JsonObject> adminQueue(String queue, int limit, int offset) {
+        return adminQueue(queue, limit, offset, null);
+    }
+
+    /**
+     * @param adminUserId the admin asking, so a candidate matched to a live profile can show that
+     *     profile's ratings exactly as a submission shows its own. Null yields no ratings, which
+     *     is the right answer for any caller that is not a signed-in admin.
+     */
+    public Future<JsonObject> adminQueue(String queue, int limit, int offset, UUID adminUserId) {
         Future<List<Row>> rows = switch (queue == null ? "needs-you" : queue) {
             case "awaiting" -> candidates.awaitingEvidence(limit, offset);
             case "resolved" -> candidates.resolved(limit, offset);
             default         -> candidates.needsAPerson(limit, offset);
         };
-        return rows.compose(found -> candidates.countsByState().map(counts -> {
+        return rows.compose(found -> {
+            /*
+              WHICH OF THESE IS ALREADY A MANAGER ROW, resolved in ONE set-based query for the
+              whole page rather than per card.
+
+              The admin queue is one list now, and a list cannot show the same person twice: a
+              candidate that matches a pending manager IS that pending manager's provenance, not a
+              second thing to decide about. Annotating here, where the page is already being
+              assembled, keeps that decision on the server - the alternative was the browser
+              matching names, which would have been a second, weaker copy of a rule that belongs
+              in SQL.
+            */
+            List<Long> ids = new java.util.ArrayList<>();
+            for (Row r : found) ids.add(r.getLong("id"));
+            return Future.all(List.of(candidates.alreadyAManager(ids),
+                                      candidates.observationsOfMany(ids)))
+                .compose(both -> {
+                java.util.Map<Long, Row> matches = both.resultAt(0);
+                /*
+                  THE SEARCHES, WITH THE PAGE. The queue draws each candidate's searches as
+                  collapsed cards inside its own card, so they have to arrive with the list: a
+                  request per card would be fifty round trips to render something nobody has
+                  clicked.
+                */
+                java.util.Map<Long, io.vertx.core.json.JsonArray> searches =
+                    new java.util.LinkedHashMap<>();
+                for (Row m : (List<Row>) both.resultAt(1)) {
+                    searches.computeIfAbsent(m.getLong("candidate_id"),
+                                             k -> new io.vertx.core.json.JsonArray())
+                            .add(observationJson(m));
+                }
+                /*
+                  THE RATINGS HELD BY THE LIVE PROFILE THIS WAS MATCHED TO.
+
+                  A candidate has no ratings of its own - nothing can have been rated against a
+                  row that is not a manager - so the ratings that bear on the decision are the
+                  ones the profile it duplicates already carries. One query for the page.
+                */
+                List<Long> liveIds = new java.util.ArrayList<>();
+                for (Row r : found) {
+                    Row match = matches.get(r.getLong("id"));
+                    Long liveId = match == null ? null : match.getLong("live_manager_id");
+                    if (liveId != null) liveIds.add(liveId);
+                }
+                Future<java.util.Map<Long, io.vertx.core.json.JsonArray>> ratings =
+                    /*
+                      adminService IS NULLABLE. This service is constructed without one wherever
+                      the ratings projection is not needed, the integration harness included, and
+                      a queue that throws rather than omitting a decoration is a queue that cannot
+                      be drawn at all. Found by the test that asserts a live match: six others
+                      passed because they had no live manager to fetch ratings for.
+                    */
+                    adminUserId == null || liveIds.isEmpty() || adminService == null
+                        ? Future.succeededFuture(java.util.Map.of())
+                        : adminService.ratingsForManagers(liveIds, adminUserId);
+                return ratings.compose(byManager ->
+                       candidates.countsByState().map(counts -> {
             io.vertx.core.json.JsonArray out = new io.vertx.core.json.JsonArray();
-            for (Row r : found) out.add(candidateSummary(r));
+            for (Row r : found) {
+                JsonObject summary = candidateSummary(r);
+                Row match = matches.get(r.getLong("id"));
+                summary.put("observations",
+                            searches.getOrDefault(r.getLong("id"),
+                                                  new io.vertx.core.json.JsonArray()));
+                summary.put("matchedPendingManagerId",
+                            match == null ? null : match.getLong("pending_manager_id"));
+                summary.put("matchedLiveManagerId",
+                            match == null ? null : match.getLong("live_manager_id"));
+                /*
+                  SAID THE SAME WAY THE SUBMISSIONS QUEUE SAYS IT, deliberately. "If the manager
+                  also is already live we should CONTINUE to say that on the consolidated panel
+                  the exact same way we do today - no change to that." So this is shaped as the
+                  one-element duplicate list that queue's panel already renders, rather than as a
+                  second vocabulary for the same fact.
+                */
+                JsonObject live = match == null ? null : match.getJsonObject("live_manager");
+                if (live != null) {
+                    summary.put("duplicateCandidates", new io.vertx.core.json.JsonArray().add(
+                        new JsonObject()
+                            .put("id", live.getLong("id"))
+                            .put("name", live.getString("name"))
+                            .put("title", live.getString("title"))
+                            .put("company", live.getString("company"))
+                            .put("slug", live.getString("slug"))
+                            .put("city", live.getString("city"))
+                            .put("state", live.getString("state"))
+                            .put("country", live.getString("country"))
+                            .put("reviewsCount", live.getInteger("reviews_count"))
+                            .put("approvalStatus", live.getString("approval_status"))
+                            /*
+                              ZERO BY CONSTRUCTION. alreadyAManager matches on an EXACT normalised
+                              name; the fuzzy question is a different one, asked by the duplicate
+                              detector. Sending it keeps the panel's existing copy honest rather
+                              than letting it print "undefined characters different".
+                            */
+                            .put("nameDistance", 0)));
+                    summary.put("reviews", byManager.getOrDefault(live.getLong("id"),
+                                                 new io.vertx.core.json.JsonArray()));
+                }
+                out.add(summary);
+            }
             int needsYou = counts.getOrDefault(CandidateState.NEEDS_ADMIN_REVIEW.wireName(), 0)
                          + counts.getOrDefault(CandidateState.ADMIN_LOCKED.wireName(), 0);
             return new JsonObject()
@@ -1994,7 +2101,9 @@ public class ManagerDiscoveryService {
                   mistake the three lists exist to stop.
                 */
                 .put("needsYouTotal", needsYou);
-        }));
+            }));
+            });
+        });
     }
 
     /**
@@ -2039,12 +2148,7 @@ public class ManagerDiscoveryService {
                           when each arrived, and cannot say what any of them said. That is the
                           stated trade and the surface should show it rather than hide the gap.
                         */
-                        observed.add(new JsonObject()
-                            .put("kind", m.getString("observed_kind"))
-                            .put("fieldsBorne", new io.vertx.core.json.JsonArray(
-                                java.util.Arrays.asList(m.getArrayOfStrings("fields_borne"))))
-                            .put("observedAt", String.valueOf(m.getValue("observed_at")))
-                            .put("payloadExpired", m.getJsonObject("payload") == null));
+                        observed.add(observationJson(m));
                     }
 
                     io.vertx.core.json.JsonArray decided = new io.vertx.core.json.JsonArray();
@@ -2139,6 +2243,67 @@ public class ManagerDiscoveryService {
     // ── the administrative actions that resolve a case ───────────────────────
 
     /**
+     * ONE DECISION PER CASE. The guard every closing action needs and only one of them had.
+     *
+     * <p>Reported from the admin page as "why do I need to approve a resolved manager?" The
+     * Resolved list is history - {@code approved}, {@code resolved_against_existing},
+     * {@code dismissed}, {@code expired}, {@code combined} - and the detail panel offered the
+     * full row of decision buttons on every one of them. {@link #adminPublish} refused. Nothing
+     * else did.
+     *
+     * <p>{@code adminDismiss} was the one that mattered: it reaches
+     * {@code ManagerCandidateRepository#markDismissed}, which guards the revision and
+     * {@code state <> 'admin_locked'} and nothing else, while telling the caller it refuses a
+     * candidate that "is already closed". Pressing Dismiss on an approved candidate moved it to
+     * {@code dismissed} with {@code manager_id} intact, so the audit said the candidate was
+     * thrown away while the profile it created was live, and the row kept that manager's slot in
+     * {@code manager_candidates_one_per_manager} so nothing could ever publish as them again.
+     * Proven against the schema: the update returned
+     * {@code dismissed | still_points_at_a_live_manager = t}.
+     *
+     * <p>{@code adminCombine} and {@code adminSplit} had the same hole and the same shape of
+     * consequence: an approved candidate combined into another keeps {@code manager_id} while
+     * its state says it was absorbed.
+     *
+     * <p>NOT applied to {@code adminUncombine} or {@code adminUnlock}, which exist precisely to
+     * act on {@code combined} and {@code admin_locked}, and {@code admin_locked} is a handover
+     * rather than an outcome - see {@link CandidateState#closed()}.
+     *
+     * @return a failed future when the candidate has already been decided, otherwise succeeded
+     */
+    /**
+     * Loads a candidate and refuses if somebody has already finished with it.
+     *
+     * <p>Proven against the local database in a rolled-back transaction: dismissing an already
+     * APPROVED candidate was accepted, the row became {@code dismissed}, and it kept the
+     * {@code manager_id} of the live manager it had produced - so a published profile was left
+     * owned by a row that says nobody wanted it, holding the single
+     * {@code manager_candidates_one_per_manager} slot for that manager.
+     *
+     * <p>{@code admin_locked} is deliberately NOT closed. A lock is a handover to a person, not an
+     * outcome, and the person it was handed to must be able to act.
+     */
+    private Future<Row> openCandidateOrRefuse(long candidateId) {
+        return candidates.byId(candidateId).compose(candidate -> {
+            if (candidate == null) {
+                return Future.failedFuture(ServiceException.notFound("Candidate not found"));
+            }
+            return refuseIfClosed(candidate).map(ignored -> candidate);
+        });
+    }
+
+    private static Future<Void> refuseIfClosed(Row candidate) {
+        CandidateState state = CandidateState.fromWireName(candidate.getString("state"));
+        if (state != null && state.closed()) {
+            // Worded the same way adminPublish always worded it: the integration tests read
+            // "already approved" out of this message, and an operator reads the state itself.
+            return Future.failedFuture(ServiceException.badRequest(
+                "That candidate is already " + candidate.getString("state")));
+        }
+        return Future.succeededFuture();
+    }
+
+    /**
      * An admin publishes a candidate, and the hard gates still apply.
      *
      * <p>What an admin overrides and what they do not is the whole of this method. They override
@@ -2161,14 +2326,8 @@ public class ManagerDiscoveryService {
                 return Future.failedFuture(ServiceException.conflict(
                     "That candidate has changed since you loaded it. Reload and look again."));
             }
-            CandidateState state = CandidateState.fromWireName(candidate.getString("state"));
-            if (state == CandidateState.APPROVED
-                || state == CandidateState.RESOLVED_AGAINST_EXISTING
-                || state == CandidateState.COMBINED || state == CandidateState.DISMISSED) {
-                return Future.failedFuture(ServiceException.badRequest(
-                    "That candidate is already " + candidate.getString("state")));
-            }
-            return assertGatesPass(candidate).compose(ignored -> {
+            return refuseIfClosed(candidate)
+              .compose(open -> assertGatesPass(candidate)).compose(ignored -> {
                 CandidateDecisionEngine.Outcome outcome = new CandidateDecisionEngine.Outcome(
                     CandidateDecisionRepository.ACTION_PUBLISH,
                     "published by an admin" + (note == null || note.isBlank() ? "" : ": " + note),
@@ -2180,9 +2339,97 @@ public class ManagerDiscoveryService {
     }
 
     /** An admin dismisses a candidate: it was nothing, or it is not something to publish. */
+    /**
+     * An admin corrects the consolidated view by hand.
+     *
+     * <p>Asked for plainly: "in the consolidated view I should still be able to edit the title,
+     * company, first and last name and country just like I do today." Until now there was no way:
+     * {@code correct} existed as a decision action but only {@link CandidateDecisionEngine} ever
+     * produced one, so the one surface that shows a reconstructed person offered no way to fix a
+     * reconstruction that was wrong.
+     *
+     * <h2>What it writes, and what it leaves alone</h2>
+     *
+     * <p>Only the fields named, and each one keeps its history: {@code previousValue} records what
+     * it said, {@code source} becomes {@code admin}, and {@code because} says so in words, so the
+     * provenance table on the card keeps meaning what it says. The searches are untouched - an
+     * admin correcting the consolidated view is not a claim about what anybody typed, which is
+     * exactly why editing the individual searches was never wanted.
+     *
+     * <p>{@code variants} is left as it was. It counts how many different values were SEEN, and an
+     * admin choosing between them does not unsee the others.
+     */
+    public Future<JsonObject> adminCorrect(long candidateId, int revision, JsonObject edits,
+                                           UUID adminUserId, String note) {
+        if (edits == null || edits.isEmpty()) {
+            return Future.failedFuture(ServiceException.badRequest("Nothing to change."));
+        }
+        return openCandidateOrRefuse(candidateId).compose(candidate -> {
+            if (candidate.getInteger("revision") != revision) {
+                return Future.failedFuture(ServiceException.conflict(
+                    "That changed since you loaded it. Reload and look again."));
+            }
+            JsonObject fields = CandidateDecisionEngine.fieldsOf(candidate);
+            List<String> changed = new java.util.ArrayList<>();
+
+            for (String key : List.of(F_NAME, F_COMPANY, F_TITLE, F_COUNTRY, F_STATE)) {
+                if (!edits.containsKey(key)) continue;
+                String typed = edits.getString(key);
+                String next = typed == null ? "" : typed.trim();
+                if (next.length() > 200) {
+                    return Future.failedFuture(ServiceException.badRequest(
+                        "That " + key + " is too long."));
+                }
+                JsonObject field = fields.getJsonObject(key);
+                String was = field == null ? null : field.getString("value");
+                if (java.util.Objects.equals(was, next)) continue;
+
+                JsonObject updated = field == null ? new JsonObject() : field.copy();
+                updated.put("value", next)
+                       .put("source", "admin")
+                       .put("because", "corrected by an admin")
+                       .put("previousValue", was);
+                fields.put(key, updated);
+                changed.add(key + ": \"" + (was == null ? "" : was) + "\" to \"" + next + "\"");
+            }
+
+            /*
+              THE NAME IS THE ONE FIELD THAT CANNOT BE EMPTIED. Every other value on a candidate is
+              allowed to be unknown - that is the ordinary state of a person reconstructed from a
+              half-typed search - but a row with no name cannot be retrieved, cannot be matched
+              against a manager, and cannot be published.
+            */
+            String name = valueOf(fields, F_NAME);
+            if (name == null || name.isBlank()) {
+                return Future.failedFuture(ServiceException.badRequest(
+                    "A candidate needs a name."));
+            }
+            if (changed.isEmpty()) {
+                return Future.succeededFuture(candidateSummary(candidate));
+            }
+
+            String reason = (note == null || note.isBlank()
+                             ? "corrected by an admin" : note)
+                          + " (" + String.join("; ", changed) + ")";
+            return pool.withTransaction(conn ->
+                candidates.update(conn, candidateId, revision, fields, null, null, null)
+                    .compose(updated -> {
+                        if (updated == null) {
+                            return Future.failedFuture(ServiceException.conflict(
+                                "That changed while you were editing it. Reload and look again."));
+                        }
+                        return decisions.recordAdmin(conn, candidateId, revision,
+                                CandidateDecisionRepository.ACTION_CORRECT, adminUserId,
+                                PublicationPolicy.active().version(), reason, null)
+                            .map(done -> candidateSummary(updated));
+                    }));
+        });
+    }
+
     public Future<JsonObject> adminDismiss(long candidateId, int revision, UUID adminUserId,
                                            String note) {
-        return pool.withTransaction(conn -> candidates.markDismissed(conn, candidateId, revision)
+        return openCandidateOrRefuse(candidateId).compose(unused ->
+               pool.withTransaction(conn -> candidates.markDismissed(conn, candidateId, revision)
             .compose(dismissed -> {
                 if (dismissed == null) {
                     return Future.failedFuture(ServiceException.conflict(
@@ -2193,7 +2440,7 @@ public class ManagerDiscoveryService {
                         PublicationPolicy.active().version(),
                         note == null || note.isBlank() ? "dismissed by an admin" : note, null)
                     .map(done -> candidateSummary(dismissed));
-            }));
+            })));
     }
 
     /**
@@ -2205,7 +2452,8 @@ public class ManagerDiscoveryService {
      */
     public Future<JsonObject> adminAssociate(long candidateId, int revision, long managerId,
                                              UUID adminUserId, String note) {
-        return managers.findPubliclyVisibleId(managerId).compose(visible -> {
+        return openCandidateOrRefuse(candidateId).compose(unused ->
+               managers.findPubliclyVisibleId(managerId).compose(visible -> {
             if (!Boolean.TRUE.equals(visible)) {
                 return Future.failedFuture(ServiceException.badRequest(
                     "That manager is not one a contributor can reach, so a candidate must not be "
@@ -2232,7 +2480,7 @@ public class ManagerDiscoveryService {
                                    : ""), null))
                         .map(done -> candidateSummary(updated));
                 }));
-        });
+        }));
     }
 
     /**
@@ -2372,7 +2620,8 @@ public class ManagerDiscoveryService {
             return Future.failedFuture(ServiceException.badRequest(
                 "A candidate cannot be combined into itself."));
         }
-        return candidates.byId(survivorId).compose(survivor -> {
+        return openCandidateOrRefuse(loserId).compose(unusedLoser ->
+               candidates.byId(survivorId).compose(survivor -> {
             if (survivor == null) {
                 return Future.failedFuture(ServiceException.notFound("Survivor not found"));
             }
@@ -2398,7 +2647,7 @@ public class ManagerDiscoveryService {
                             .compose(done -> candidates.recountDistinctSessions(conn, survivorId))
                             .map(counted -> candidateSummary(combined));
                     }));
-        });
+        }));
     }
 
     /** Undoes a combine. The memberships went across, so they come back with it. */
@@ -2447,11 +2696,8 @@ public class ManagerDiscoveryService {
             return Future.failedFuture(ServiceException.badRequest(
                 "Name the observations to split out. A split that moves nothing is a lock."));
         }
-        return candidates.byId(candidateId).compose(candidate -> {
-            if (candidate == null) {
-                return Future.failedFuture(ServiceException.notFound("Candidate not found"));
-            }
-            return candidates.observationsOf(candidateId).compose(membership -> {
+        return openCandidateOrRefuse(candidateId).compose(candidate ->
+               candidates.observationsOf(candidateId).compose(membership -> {
                 java.util.Set<Long> held = new java.util.HashSet<>();
                 for (Row m : membership) held.add(m.getLong("id"));
                 for (Long wanted : membershipIds) {
@@ -2488,8 +2734,7 @@ public class ManagerDiscoveryService {
                             .compose(done -> candidates.recountDistinctSessions(conn, newId))
                             .map(done -> candidateSummary(created));
                     }));
-            });
-        });
+            }));
     }
 
     /**
@@ -2585,6 +2830,42 @@ public class ManagerDiscoveryService {
                 if (failure instanceof StaleDecision) return Future.succeededFuture(false);
                 return Future.failedFuture(failure);
             });
+    }
+
+    /**
+     * One contributing search, as the admin surfaces show it.
+     *
+     * <p>Shared by the list and the detail deliberately: the queue draws these as cards under each
+     * candidate and the detail panel draws the same cards, and two projections of one row drift
+     * the moment somebody adds a field to only one of them.
+     */
+    private static JsonObject observationJson(Row m) {
+        return new JsonObject()
+            /*
+              THE MEMBERSHIP ROW'S OWN ID. Its absence made Split unusable: the panel renders a
+              checkbox per observation only when it has an id to send, so the list rendered none
+              and the button could never leave its disabled state. Nothing failed; the control was
+              simply dead.
+            */
+            .put("id", m.getLong("id"))
+            .put("kind", m.getString("observed_kind"))
+            .put("fieldsBorne", new io.vertx.core.json.JsonArray(
+                java.util.Arrays.asList(m.getArrayOfStrings("fields_borne"))))
+            .put("observedAt", String.valueOf(m.getValue("observed_at")))
+            /*
+              WHAT THE SEARCH ACTUALLY SAID, while it still exists.
+
+              Asked for directly: a list of drop-downs of the searches that comprised the
+              consolidated view, so somebody can "piece things together myself if need be".
+              Without the payload a card could say that six searches touched the company field and
+              never what any of them typed, which answers nothing.
+
+              Null past seven days, and that is the stated trade rather than a fault:
+              payloadExpired tells the surface which it is looking at. These are admin-only
+              endpoints; the payload is the text a visitor typed into a public search box.
+            */
+            .put("payload", m.getJsonObject("payload"))
+            .put("payloadExpired", m.getJsonObject("payload") == null);
     }
 
     /** The summary shape every admin list and the detail view share, so they cannot drift. */

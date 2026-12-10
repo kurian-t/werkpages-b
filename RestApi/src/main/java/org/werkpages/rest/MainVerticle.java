@@ -714,6 +714,7 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminDiscoveryUnlockCandidate", adminHandler::handleDiscoveryUnlock);
                         routerFactory.addHandlerByOperationId("adminDiscoveryPublishCandidate", adminHandler::handleDiscoveryPublish);
                         routerFactory.addHandlerByOperationId("adminDiscoveryDismissCandidate", adminHandler::handleDiscoveryDismiss);
+                        routerFactory.addHandlerByOperationId("adminDiscoveryCorrectCandidate", adminHandler::handleDiscoveryCorrect);
                         routerFactory.addHandlerByOperationId("adminDiscoveryAssociateCandidate", adminHandler::handleDiscoveryAssociate);
                         routerFactory.addHandlerByOperationId("adminDiscoveryCombineCandidate", adminHandler::handleDiscoveryCombine);
                         routerFactory.addHandlerByOperationId("adminDiscoveryUncombineCandidate", adminHandler::handleDiscoveryUncombine);

@@ -952,6 +952,13 @@ class ManagerDiscoveryIntegrationTest {
             .map(rs -> rs.iterator().next().getString("state")));
     }
 
+    /** The published manager a candidate names, or null. Read to prove a refusal changed nothing. */
+    private Long managerIdOf(long candidateId) throws Exception {
+        return await(pool.preparedQuery("SELECT manager_id FROM manager_candidates WHERE id = $1")
+            .execute(Tuple.of(candidateId))
+            .map(rs -> rs.iterator().next().getLong("manager_id")));
+    }
+
     private int count(String table) throws Exception {
         return await(pool.query("SELECT count(*)::int AS n FROM " + table).execute()
             .map(rs -> rs.iterator().next().getInteger("n")));
@@ -1276,6 +1283,53 @@ class ManagerDiscoveryIntegrationTest {
             String.valueOf(refused.getMessage()));
     }
 
+    /**
+     * THE OTHER HALF OF THE SAME RULE, and the half that was missing.
+     *
+     * <p>Reported from the admin page: "why do I need to approve a resolved manager?" The detail
+     * panel renders the same six buttons whatever state a candidate is in, so a row opened from
+     * the Resolved list - which is {@code approved}, {@code resolved_against_existing},
+     * {@code dismissed}, {@code expired} and {@code combined}, i.e. history - still offered
+     * Publish and Dismiss. Publish was refused by {@link ManagerDiscoveryService#adminPublish}.
+     * Dismiss was not.
+     *
+     * <p>{@code adminDismiss} goes through {@code markDismissed}, which guards the revision and
+     * {@code state <> 'admin_locked'} and nothing else, while telling the caller it refuses a
+     * candidate that "is already closed". It did not. Pressing Dismiss on an approved candidate
+     * moved it to {@code dismissed} while it kept {@code manager_id}, so:
+     *
+     * <ul>
+     *   <li>the audit said the candidate was thrown away while the profile it published is live
+     *       and serving the public;</li>
+     *   <li>the row kept that manager's slot in {@code manager_candidates_one_per_manager}, so
+     *       no other candidate could ever publish as that manager again.</li>
+     * </ul>
+     *
+     * <p>Proven against the schema before the fix: inserting an {@code approved} candidate naming
+     * a live manager and running that exact update returned
+     * {@code dismissed | still_points_at_a_live_manager = t}. The one-directional CHECKs
+     * ({@code state <> 'approved' OR manager_id IS NOT NULL}) do not speak to this direction.
+     *
+     * <p>The assertion that matters is the second one: refusing is no good if the row moved anyway.
+     */
+    @Test
+    @DisplayName("an already-closed candidate is not dismissed, and keeps its published manager")
+    void adminDismissRefusesAClosedCandidate() throws Exception {
+        UUID admin = seedUser();
+        long managerId = seedManager("Dana Okonkwo", "Acme Corp", "Manager", "approved");
+        long id = seedApprovedCandidate(managerId, "Dana Okonkwo", "Acme Corp", "Manager");
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminDismiss(id, revisionOf(id), admin, "pressed from Resolved")));
+        assertTrue(String.valueOf(refused.getMessage()).toLowerCase().contains("already"),
+            String.valueOf(refused.getMessage()));
+
+        assertEquals("approved", stateOf(id),
+            "a refusal that still moved the row is not a refusal");
+        assertEquals(Long.valueOf(managerId), managerIdOf(id),
+            "the published manager must keep its candidate, and its one_per_manager slot");
+    }
+
     // ── the evidence rules, end to end ───────────────────────────────────────
 
     /**
@@ -1359,6 +1413,222 @@ class ManagerDiscoveryIntegrationTest {
     }
 
     // ── helpers for the above ────────────────────────────────────────────────
+
+    // ── one queue, and nobody in it twice ────────────────────────────────────
+
+    /**
+     * A candidate that is the same person as a pending submission is that submission's provenance.
+     *
+     * <p>Asked for in these words: "whatever manager is there should not exist twice now in our
+     * pending queue going forward, right? Just once." It did exist twice. One search on 2026-12-02
+     * produced candidate 1 and pending manager 123, both Alan Ziemianin at hob nob, because the
+     * legacy search path and the observation path each write their own row and neither knows about
+     * the other. While those were two separate lists it was merely confusing; in one list it is
+     * the same name twice, which no operator should have to reconcile by eye.
+     *
+     * <p>The match is decided in SQL for the whole page, so this asserts the annotation the queue
+     * carries rather than anything the browser works out.
+     */
+    @Test
+    @DisplayName("a candidate that duplicates a pending submission is marked as its provenance")
+    void theQueueMarksACandidateThatDuplicatesAPendingSubmission() throws Exception {
+        UUID admin = seedUser();
+        long pending = seedManager("Alan Ziemianin", "hob nob", "Food and Beverage Manager",
+                                   "pending_approval");
+        long id = seedCandidate("Alan Ziemianin", "hob nob", "Food and Beverage Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        JsonObject row = candidateInQueue(id, admin);
+        assertEquals(Long.valueOf(pending), row.getLong("matchedPendingManagerId"),
+            "the queue must know this candidate and that submission are one person");
+        assertNull(row.getLong("matchedLiveManagerId"),
+            "nothing is live, so there is nothing live to match");
+    }
+
+    /**
+     * A half-typed employer matches the finished one, because that is what the queue is full of.
+     *
+     * <p>Read out of the live database on 2026-12-09: pending {@code Bob Burgers at IB} beside live
+     * {@code Bob Burgers at IBM}, {@code James Hays at Goog} beside {@code James Hayz at Google},
+     * {@code George Ofthejungle at Face} beside {@code George Ofthejungle at Facebook}. In every
+     * case the partial row was written FIRST - 8 before 9, 25 before 26, 121 before 122 - because
+     * somebody typed "Face", a row was written for it, and they carried on typing.
+     *
+     * <p>Exact name, prefix-tolerant company, and no fuzziness: this question is "are these two
+     * rows one thing", which is stricter than "might these be the same person". The generous
+     * version of that question is already asked by the duplicate detector, and being generous here
+     * would hide a genuinely separate candidate from the only list that shows it.
+     */
+    @Test
+    @DisplayName("a candidate whose employer was half-typed still matches the live profile")
+    void aHalfTypedEmployerStillMatchesTheLiveProfile() throws Exception {
+        UUID admin = seedUser();
+        long live = seedManager("George Ofthejungle", "Facebook", "Manager", "ghost");
+        long id = seedCandidate("George Ofthejungle", "Face", "Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        JsonObject row = candidateInQueue(id, admin);
+        assertEquals(Long.valueOf(live), row.getLong("matchedLiveManagerId"),
+            "Face and Facebook are one employer typed twice");
+
+        /*
+          AND IT IS SAID IN THE WORDS THE QUEUE ALREADY USES. "If the manager ALSO is already live
+          we should CONTINUE to say that on the consolidated panel THE EXACT SAME WAY WE DO TODAY."
+          So the annotation is shaped as the duplicate list the submissions queue already renders,
+          rather than as a second vocabulary for one fact.
+        */
+        var duplicates = row.getJsonArray("duplicateCandidates");
+        assertNotNull(duplicates, "the card has to be able to name what it may already be");
+        assertEquals(1, duplicates.size());
+        assertEquals("Facebook", duplicates.getJsonObject(0).getString("company"));
+        assertEquals(Integer.valueOf(0), duplicates.getJsonObject(0).getInteger("nameDistance"),
+            "the name matched exactly, so the panel must not claim characters differ");
+    }
+
+    /**
+     * A candidate that is nobody else's row stays a row of its own.
+     *
+     * <p>The counterpart to the two above, and the one that would be silently destroyed by making
+     * the match generous: an ordinary candidate is somebody with no manager row anywhere, and it
+     * must appear in the queue unannotated.
+     */
+    @Test
+    @DisplayName("a candidate nobody has a row for is left alone")
+    void aCandidateWithNoManagerRowIsLeftAlone() throws Exception {
+        UUID admin = seedUser();
+        seedManager("Someone Else", "Acme Corp", "Manager", "approved");
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        JsonObject row = candidateInQueue(id, admin);
+        assertNull(row.getLong("matchedPendingManagerId"));
+        assertNull(row.getLong("matchedLiveManagerId"));
+    }
+
+    /**
+     * The queue carries what each search actually said, not only that one happened.
+     *
+     * <p>Asked for directly: a list of drop-downs of the searches behind the consolidated view, so
+     * that somebody can "look at the individual searches and piece things together myself if need
+     * be". Before this the surface could say that six searches touched the company field and never
+     * what any of them typed, which answers nothing.
+     *
+     * <p>They arrive with the list rather than per card, because a queue of fifty would otherwise
+     * pay for fifty detail requests to render something nobody has opened.
+     */
+    @Test
+    @DisplayName("the queue carries each contributing search, with what it said")
+    void theQueueCarriesWhatEachSearchSaid() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidateWithObservation("Priya Raman", "Northwind Logistics",
+                                               UUID.randomUUID());
+
+        JsonObject row = candidateInQueue(id, admin);
+        var searches = row.getJsonArray("observations");
+        assertNotNull(searches, "the card draws these, so they must arrive with the page");
+        assertEquals(1, searches.size());
+        JsonObject one = searches.getJsonObject(0);
+        assertNotNull(one.getLong("id"),
+            "without the membership id the split control renders no checkbox and is dead");
+        assertFalse(one.getBoolean("payloadExpired"), "this one was written a moment ago");
+        assertEquals("Priya Raman", one.getJsonObject("payload").getString("name"));
+    }
+
+    // ── correcting the consolidated view ─────────────────────────────────────
+
+    /**
+     * An admin corrects the consolidated view, and the correction keeps its history.
+     *
+     * <p>Asked for plainly: "in the consolidated view I should still be able to edit the title,
+     * company, first and last name and country just like I do today." There was no way to: the
+     * {@code correct} action existed but only the engine ever produced one, so the single surface
+     * that shows a reconstructed person offered no way to fix a wrong reconstruction.
+     *
+     * <p>What is asserted here is not only that the value changed. Each corrected field keeps what
+     * it said in {@code previousValue} and is marked as coming from an admin, because the card
+     * shows every field's provenance and a hand correction that claimed to come from a search
+     * would make that display a lie.
+     */
+    @Test
+    @DisplayName("an admin corrects a candidate, and the field keeps what it used to say")
+    void anAdminCorrectsTheConsolidatedView() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Office Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        JsonObject corrected = await(discovery.adminCorrect(id, revisionOf(id),
+            new JsonObject().put("title", "Practice Manager"), admin, "they said so on the phone"));
+
+        JsonObject title = corrected.getJsonObject("fields").getJsonObject("title");
+        assertEquals("Practice Manager", title.getString("value"));
+        assertEquals("Office Manager", title.getString("previousValue"),
+            "the provenance table must still be able to say what it said before");
+        assertEquals("admin", title.getString("source"),
+            "a hand correction must not be displayed as something a search produced");
+
+        JsonObject detail = await(discovery.adminCandidate(id));
+        var decisions = detail.getJsonArray("decisions");
+        assertTrue(decisions.stream().anyMatch(d -> "correct".equals(
+                ((JsonObject) d).getString("action"))),
+            "every admin act on a candidate is recorded, and this one is no exception");
+    }
+
+    /**
+     * The one field a correction cannot empty.
+     *
+     * <p>Every other value on a candidate is allowed to be unknown - that is the ordinary state of
+     * somebody reconstructed from a half-typed search - but a row with no name cannot be
+     * retrieved, cannot be matched against a manager, and cannot be published.
+     */
+    @Test
+    @DisplayName("a correction cannot leave a candidate with no name")
+    void aCorrectionCannotEmptyTheName() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminCorrect(id, revisionOf(id),
+                new JsonObject().put("name", "   "), admin, null)));
+        assertTrue(String.valueOf(refused.getMessage()).toLowerCase().contains("name"),
+            String.valueOf(refused.getMessage()));
+        assertEquals("Dana Whitcombe", await(pool.preparedQuery(
+                "SELECT fields #>> '{name,value}' AS n FROM manager_candidates WHERE id = $1")
+            .execute(Tuple.of(id)).map(rs -> rs.iterator().next().getString("n"))),
+            "a refusal that still wrote is not a refusal");
+    }
+
+    /**
+     * A candidate somebody has already finished with is not editable either.
+     *
+     * <p>The same guard as publish, dismiss, associate, combine and split. Correcting a published
+     * candidate's fields would change the stated provenance of a profile that is already live and
+     * change nothing about the profile itself, which is the worst of both.
+     */
+    @Test
+    @DisplayName("a closed candidate cannot be corrected")
+    void aClosedCandidateCannotBeCorrected() throws Exception {
+        UUID admin = seedUser();
+        long managerId = seedManager("Dana Okonkwo", "Acme Corp", "Manager", "approved");
+        long id = seedApprovedCandidate(managerId, "Dana Okonkwo", "Acme Corp", "Manager");
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminCorrect(id, revisionOf(id),
+                new JsonObject().put("title", "Director"), admin, null)));
+        assertTrue(String.valueOf(refused.getMessage()).toLowerCase().contains("already"),
+            String.valueOf(refused.getMessage()));
+        assertEquals("approved", stateOf(id));
+    }
+
+    /** One candidate as the admin queue serves it, which is where the annotations live. */
+    private static JsonObject candidateInQueue(long candidateId, UUID admin) throws Exception {
+        JsonObject page = await(discovery.adminQueue("needs-you", 50, 0, admin));
+        for (Object entry : page.getJsonArray("candidates")) {
+            JsonObject row = (JsonObject) entry;
+            if (row.getLong("id") == candidateId) return row;
+        }
+        throw new AssertionError("candidate " + candidateId + " was not in the needs-you queue");
+    }
 
     private static long seedCandidate(String name, String company, String title,
                                       DiscoveryTypes.CandidateState state) throws Exception {

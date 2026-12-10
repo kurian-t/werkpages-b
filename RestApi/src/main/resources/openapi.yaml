@@ -6594,6 +6594,49 @@ paths:
         '409': { description: The candidate has changed since it was loaded }
         '503': { description: Manager discovery not configured }
 
+  /api/admin/discovery/candidates/{id}/correct:
+    post:
+      operationId: adminDiscoveryCorrectCandidate
+      summary: Correct a candidate's consolidated view by hand (admin only).
+      description: >
+        The one write on a candidate that is not a decision about its fate. Each field changed
+        keeps what it said in previousValue and is marked as coming from an admin, so the
+        provenance shown on the card stays true. The contributing searches are never altered.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: { type: integer }
+                name:     { type: string, maxLength: 200, nullable: true }
+                company:  { type: string, maxLength: 200, nullable: true }
+                title:    { type: string, maxLength: 200, nullable: true }
+                country:  { type: string, maxLength: 200, nullable: true }
+                state:    { type: string, maxLength: 200, nullable: true }
+                note:     { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The corrected candidate
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Nothing to change, a value too long, or an empty name" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '409': { description: The candidate has changed since it was loaded }
+        '503': { description: Manager discovery not configured }
+
   /api/admin/discovery/candidates/{id}/associate:
     post:
       operationId: adminDiscoveryAssociateCandidate

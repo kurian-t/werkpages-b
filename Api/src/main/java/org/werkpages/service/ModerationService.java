@@ -105,7 +105,10 @@ public final class ModerationService {
                     WHERE resolved_at IS NULL AND blocks_publication)                 AS open_blocking_conflicts,
                   (SELECT min(detected_at) FROM role_conflicts WHERE resolved_at IS NULL) AS oldest_conflict,
                   (SELECT count(*) FROM reviews
-                    WHERE disposition = 'held' AND deleted_at IS NULL)                AS held_ratings,
+                    -- origin = 'contributor' for the reason heldRatings' own query carries it:
+                    -- the number above a list has to count what the list shows.
+                    WHERE disposition = 'held' AND deleted_at IS NULL
+                      AND origin = 'contributor')                                     AS held_ratings,
                   (SELECT min(created_at) FROM reviews
                     WHERE disposition = 'held' AND deleted_at IS NULL)                AS oldest_held_rating
                 """).execute()
@@ -161,7 +164,8 @@ public final class ModerationService {
                        (SELECT count(*) FROM reviews r
                           JOIN role_claims rc2 ON rc2.id = r.claim_id
                          WHERE rc2.resolved_role_id = ch.id
-                           AND r.disposition = 'held' AND r.deleted_at IS NULL)
+                           AND r.disposition = 'held' AND r.deleted_at IS NULL
+                           AND r.origin = 'contributor')
                          AS held_ratings,
                        (SELECT count(*) FROM role_conflict_claims rcc
                           JOIN role_conflicts cf ON cf.id = rcc.conflict_id
@@ -765,7 +769,8 @@ public final class ModerationService {
                        (SELECT count(*) FROM reviews r
                           JOIN role_conflict_claims rcc ON rcc.claim_id = r.claim_id
                          WHERE rcc.conflict_id = cf.id AND rcc.role = 'subject'
-                           AND r.disposition = 'held' AND r.deleted_at IS NULL) AS held_ratings
+                           AND r.disposition = 'held' AND r.deleted_at IS NULL
+                           AND r.origin = 'contributor') AS held_ratings
                   FROM role_conflicts cf
                  WHERE cf.resolved_at IS NULL
                  ORDER BY cf.blocks_publication DESC, cf.detected_at
@@ -1255,6 +1260,20 @@ public final class ModerationService {
                   LEFT JOIN career_history ch
                          ON ch.id = COALESCE(rc.resolved_role_id, r.withdrawn_role_id)
                  WHERE r.disposition = 'held' AND r.deleted_at IS NULL
+                   /*
+                     A PLATFORM EXAMPLE IS NOT A MODERATION TASK.
+
+                     An example reached this queue held and looked identical to somebody's
+                     opinion, so an admin could spend a decision on one and then find that no
+                     figure moved - correctly, because ReviewSql.genuine excludes examples from
+                     every statistic by design. A queue whose whole purpose is to measure how much
+                     work a person actually has must not count demonstrations as work.
+
+                     origin, not the weight flag: weight is a statistics-window concept and is
+                     also false on expired seeds, whereas origin is the durable classification
+                     (V106).
+                   */
+                   AND r.origin = 'contributor'
                    AND ($3::bigint IS NULL OR r.manager_id = $3)
                  ORDER BY r.created_at
                  LIMIT $1 OFFSET $2

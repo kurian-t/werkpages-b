@@ -299,6 +299,33 @@ public class ManagerCandidateRepository {
     }
 
     /**
+     * The searches behind MANY candidates at once, for the queue.
+     *
+     * <p>The queue draws each candidate's searches as cards beneath it, collapsed, so they are
+     * there to open rather than behind a request. One query for the page rather than one per card:
+     * fifty cards would otherwise be fifty round trips to show something nobody had clicked yet.
+     *
+     * <p>Same projection as {@link #observationsOf}, including the payload, which is NULL once the
+     * seven-day window has passed and the membership row has outlived the text.
+     */
+    public Future<List<Row>> observationsOfMany(List<Long> candidateIds) {
+        if (candidateIds == null || candidateIds.isEmpty()) {
+            return Future.succeededFuture(List.of());
+        }
+        return db.preparedQuery("""
+                SELECT co.candidate_id, co.id, co.observation_id, co.observed_kind,
+                       co.fields_borne, co.observed_at, co.contributed_at, co.episode_token,
+                       co.search_attempt_id, so.payload
+                  FROM candidate_observations co
+                  LEFT JOIN search_observations so ON so.id = co.observation_id
+                 WHERE co.candidate_id = ANY($1)
+                 ORDER BY co.candidate_id, co.observed_at, co.id
+                """)
+            .execute(Tuple.of(candidateIds.toArray(new Long[0])))
+            .map(ManagerCandidateRepository::rowList);
+    }
+
+    /**
      * How many distinct episodes contributed, recomputed from the membership rows.
      *
      * <p>Recomputed rather than incremented, because an increment on a retried session double
@@ -682,6 +709,101 @@ public class ManagerCandidateRepository {
                 """)
             .execute(Tuple.of(limit, offset))
             .map(ManagerCandidateRepository::rowList);
+    }
+
+
+    /**
+     * For each candidate named, the manager row that is ALREADY THE SAME THING.
+     *
+     * <p>Asked for directly, in these words: "whatever manager is there should not exist twice now
+     * in our pending queue going forward, right? Just once." It does today. One search on
+     * 2026-12-02 produced candidate 1 and pending manager 123, both Alan Ziemianin at hob nob,
+     * because the legacy search path and the observation path both fire on one search and neither
+     * knows about the other. Two rows, one person, one search.
+     *
+     * <p>{@link #retrieveLiveManagers} could not answer this: it filters to {@code approved} and
+     * {@code ghost}, so a PENDING manager - the entire population of the queue this feeds - was
+     * invisible to it. That is why nothing caught the duplication.
+     *
+     * <h2>Exact name, prefix-tolerant company, and no fuzziness at all</h2>
+     *
+     * <p>This decides "these two rows are one thing", which is a stricter question than "these
+     * might be the same person". The latter is already answered, generously and fuzzily, by the
+     * duplicate panel. Being generous HERE would hide a genuinely separate candidate from the only
+     * list that shows it, so the name must match exactly once normalised.
+     *
+     * <p>The company is prefix-tolerant in both directions because of what the queue is actually
+     * full of: {@code Face} beside {@code Facebook}, {@code IB} beside {@code IBM}, {@code Goog}
+     * beside {@code Google} - somebody's half-typed employer, written at a keystroke, and then the
+     * finished one. Those are the same thing by construction and the whole reason the queue reads
+     * as twenty rows for nine people.
+     *
+     * <p>{@code starts_with} rather than {@code LIKE}, deliberately: a company name containing
+     * {@code %} or {@code _} is a wildcard to LIKE, so {@code LIKE company || '%'} would match
+     * wrongly and silently for any employer with one in its name.
+     *
+     * @param candidateIds the candidates to answer for; an empty list yields an empty map
+     * @return candidate id to a row carrying {@code pending_manager_id} and
+     *         {@code live_manager_id}, either of which may be null
+     */
+    public Future<Map<Long, Row>> alreadyAManager(List<Long> candidateIds) {
+        if (candidateIds == null || candidateIds.isEmpty()) {
+            return Future.succeededFuture(Map.of());
+        }
+        return db.preparedQuery("""
+                WITH c AS (
+                  SELECT mc.id,
+                         lower(regexp_replace(btrim(mc.fields #>> '{name,value}'),
+                                              '\\s+', ' ', 'g')) AS n_name,
+                         lower(regexp_replace(btrim(coalesce(mc.fields #>> '{company,value}', '')),
+                                              '\\s+', ' ', 'g')) AS n_company
+                    FROM manager_candidates mc
+                   WHERE mc.id = ANY($1)
+                ),
+                m AS (
+                  SELECT mg.id, mg.approval_status, mg.name, mg.company, mg.title, mg.slug,
+                         mg.city, mg.state, mg.country, mg.reviews_count,
+                         lower(regexp_replace(btrim(mg.name), '\\s+', ' ', 'g'))    AS n_name,
+                         lower(regexp_replace(btrim(coalesce(mg.company, '')),
+                                              '\\s+', ' ', 'g'))                    AS n_company
+                    FROM managers mg
+                   WHERE mg.merged_into IS NULL
+                     AND mg.approval_status IN ('pending_approval','approved','ghost')
+                )
+                SELECT c.id AS candidate_id,
+                       min(m.id) FILTER (
+                         WHERE m.approval_status = 'pending_approval')      AS pending_manager_id,
+                       min(m.id) FILTER (
+                         WHERE m.approval_status IN ('approved','ghost'))   AS live_manager_id,
+                       /*
+                         THE LIVE ROW ITSELF, not only its id, so the card can say what it already
+                         exists AS in the same words the submissions queue uses today: "this may
+                         already exist", the profile named, its ratings counted, a link to open it.
+                         Fetching it per card afterwards would be one query per row of the page.
+
+                         Ordered by reviews_count so that where somebody genuinely has two live
+                         profiles the one with the ratings is the one offered, which is the one a
+                         merge should keep.
+                       */
+                       (array_agg(to_jsonb(m) ORDER BY m.reviews_count DESC NULLS LAST)
+                          FILTER (WHERE m.approval_status IN ('approved','ghost')))[1]
+                         AS live_manager
+                  FROM c
+                  JOIN m ON m.n_name = c.n_name
+                        AND c.n_name <> ''
+                        AND (
+                              m.n_company = c.n_company
+                           OR (length(c.n_company) >= 2 AND starts_with(m.n_company, c.n_company))
+                           OR (length(m.n_company) >= 2 AND starts_with(c.n_company, m.n_company))
+                        )
+                 GROUP BY c.id
+                """)
+            .execute(Tuple.of(candidateIds.toArray(new Long[0])))
+            .map(rows -> {
+                Map<Long, Row> out = new LinkedHashMap<>();
+                for (Row r : rows) out.put(r.getLong("candidate_id"), r);
+                return out;
+            });
     }
 
     /** The inspectable, non-actionable list: the pipeline is still working on these. */

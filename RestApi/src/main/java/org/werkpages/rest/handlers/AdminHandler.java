@@ -976,7 +976,7 @@ public class AdminHandler {
                 String queue = ctx.request().getParam("queue");
                 int limit  = intParam(ctx, "limit", 50, 200);
                 int offset = intParam(ctx, "offset", 0, Integer.MAX_VALUE);
-                discovery.adminQueue(queue, limit, offset)
+                discovery.adminQueue(queue, limit, offset, adminId)
                     .onSuccess(body -> ok(ctx, body))
                     .onFailure(err -> ManagersHandler.handleError(ctx, err));
             })
@@ -1069,6 +1069,24 @@ public class AdminHandler {
             Integer revision = body == null ? null : body.getInteger("revision");
             if (revision == null) return null;
             return discovery.adminPublish(id, revision, adminId, body.getString("note"));
+        }, "A revision is required, so that two admins cannot both act on the same row");
+    }
+
+    /**
+     * An admin corrects the consolidated view by hand: name, company, title, country, state.
+     *
+     * <p>The one write on a candidate that is not a decision about its fate. It takes the revision
+     * for the same reason the others do: two admins on one screen must not both overwrite a row
+     * the other has already changed.
+     */
+    public void handleDiscoveryCorrect(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            Integer revision = body == null ? null : body.getInteger("revision");
+            if (revision == null) return null;
+            io.vertx.core.json.JsonObject edits = body.copy();
+            edits.remove("revision");
+            edits.remove("note");
+            return discovery.adminCorrect(id, revision, edits, adminId, body.getString("note"));
         }, "A revision is required, so that two admins cannot both act on the same row");
     }
 

@@ -2034,6 +2034,46 @@ class ModerationIntegrationTest {
         assertEquals("held", dispositionOf(out.reviewId()));
     }
 
+    /**
+     * A PLATFORM EXAMPLE IS NOT MODERATION WORK.
+     *
+     * <p>An example reached the held queue and looked identical to somebody's opinion, so an admin
+     * could spend a decision on one and then find that no figure moved. Nothing is broken when that
+     * happens - {@code ReviewSql.genuine} excludes examples from every statistic by design, so
+     * publishing one can never change a count - which is exactly why it must not be offered as a
+     * task. The whole point of this queue is to measure how much work a person actually has, and a
+     * queue that counts demonstrations measures something else.
+     *
+     * <p>The COUNT is asserted beside the list, because the number printed above a list has to
+     * count what the list shows. Those were two separate queries and only one of them was fixed
+     * the first time a version of this was written.
+     *
+     * <p>{@code origin}, not the weight flag: weight is a statistics-window concept and is false
+     * on expired seeds too, whereas origin is the durable classification V106 introduced.
+     */
+    @Test
+    void aHeldPlatformExampleIsNeitherListedNorCountedAsWork() throws Exception {
+        RoleAwareSubmissionService.Outcome real = await(submissions.submit(
+            proposal("Depot Supervisor", LocalDate.parse("2023-03-01"), contributor)));
+
+        long role = insertRole(managerId, "Dispatch Lead", "2024-01-15", "proposed");
+        UUID example = insertWithdrawnHeldRating(role);
+        await(pool.preparedQuery("UPDATE reviews SET origin = 'platform_example' WHERE id = $1")
+            .execute(Tuple.of(example)));
+
+        JsonArray held = await(moderation.heldRatings(adminAuth0, 50, 0));
+        assertEquals(1, held.size(), "the example is not a row in the queue");
+        assertEquals(real.reviewId().toString(), held.getJsonObject(0).getString("reviewId"),
+            "and the row that IS there is the person's rating");
+
+        assertEquals(1, (int) await(moderation.queueSummary(adminAuth0)).getInteger("heldRatings"),
+            "the backlog number counts what the list shows, not demonstrations");
+
+        // Still held in the database. Excluding it from the QUEUE is not deleting it, and a
+        // developer looking for it must still find it.
+        assertEquals("held", dispositionOf(example));
+    }
+
     // ── helpers ─────────────────────────────────────────────────────────────
 
     private void assertForbidden(ThrowingRunnable body) {

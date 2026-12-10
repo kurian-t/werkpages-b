@@ -176,11 +176,51 @@ public class AdminService {
 
     // ── Pending managers ──────────────────────────────────────────────────────
 
+    /**
+     * The live profiles, each with the published duplicates it looks like.
+     *
+     * <p><b>A PUBLISHED MANAGER IS A DUPLICATE TARGET TOO.</b> {@code findLiveLookalikes} always
+     * matched against {@code approval_status IN ('approved','ghost')} on the far side, so the
+     * suggestions were always published profiles - but the only caller passed PENDING ids, so the
+     * question "does this live profile duplicate another live profile" was never asked anywhere.
+     *
+     * <p>That is the population duplicate detection is for. Two live profiles for one person both
+     * collect ratings, split that person's average between them, and each looks perfectly
+     * reasonable on its own; nothing in the product surfaced the pair. A moderator had to notice
+     * by eye, or wait for a contributor to report it.
+     *
+     * <p>Suggestions only. Nothing merges on this, exactly as in the pending queue: the asymmetry
+     * runs the right way, because an extra row a human dismisses costs a moment and a missed
+     * duplicate costs a split profile indefinitely.
+     */
     public Future<JsonObject> getGhostManagers(String auth0Id, int limit, int offset) {
         return requireAdmin(auth0Id)
             .compose(adminId -> managerRepo.findGhostForAdmin(limit, offset))
-            .map(rows -> {
-                JsonArray result = new JsonArray();
+            .compose(rows -> {
+                java.util.List<Long> liveIds = new java.util.ArrayList<>();
+                for (Row row : rows) liveIds.add(row.getLong("id"));
+                return managerRepo.findLiveLookalikes(liveIds).map(dupes -> {
+                    java.util.Map<Long, JsonArray> byLive = new java.util.HashMap<>();
+                    for (Row c : dupes) {
+                        // pending_id is the column's name, not its meaning: it is "the row this
+                        // suggestion is FOR", and it is a live manager here.
+                        byLive.computeIfAbsent(c.getLong("pending_id"), k -> new JsonArray())
+                            .add(new JsonObject()
+                                .put("id",            c.getLong("id"))
+                                .put("name",          c.getString("name"))
+                                .put("company",       c.getString("company"))
+                                .put("title",         c.getString("title"))
+                                .put("slug",          c.getString("slug"))
+                                .put("approvalStatus", c.getString("approval_status"))
+                                .put("country",       c.getString("country"))
+                                .put("state",         c.getString("state"))
+                                .put("city",          c.getString("city"))
+                                .put("logoUrl",       c.getString("company_logo_url"))
+                                .put("reviewsCount",  c.getInteger("reviews_count"))
+                                .put("overallRating", c.getValue("overall_rating"))
+                                .put("nameDistance",  c.getInteger("name_distance")));
+                    }
+                    JsonArray result = new JsonArray();
                 for (Row row : rows) {
                     result.add(new JsonObject()
                         .put("id",           row.getLong("id"))
@@ -192,6 +232,12 @@ public class AdminService {
                         .put("overallRating", row.getBigDecimal("overall_rating"))
                         .put("reviewsCount", row.getInteger("reviews_count"))
                         .put("createdAt",    row.getOffsetDateTime("created_at").toString())
+                        /*
+                          The published profiles this one looks like. duplicateCandidates, the
+                          SAME key and the same shape the pending queue sends, so one component
+                          renders both and a second spelling cannot drift from the first.
+                        */
+                        .put("duplicateCandidates", byLive.getOrDefault(row.getLong("id"), new JsonArray()))
                         /* The automated verdict, kept after publication so it can be looked
                            back on. See the repository query. */
                         .put("autoReviewOutcome",    row.getString("auto_review_outcome"))
@@ -239,7 +285,9 @@ public class AdminService {
                         .put("titleUnlisted",      row.getBoolean("title_unlisted"))
                     );
                 }
-                return new JsonObject().put("data", result).put("limit", limit).put("offset", offset);
+                    return new JsonObject().put("data", result)
+                        .put("limit", limit).put("offset", offset);
+                });
             });
     }
 
@@ -2981,6 +3029,40 @@ public class AdminService {
                 return new JsonObject()
                     .put("managers", managers)
                     .put("reviews",  reviews);
+            });
+    }
+
+    /**
+     * The ratings held by each of several managers, in the queue's own shape.
+     *
+     * <p>Exists so the review queue can show a candidate's ratings the same way it shows a
+     * submission's: "if the manager has a rating, it should appear on the consolidated card the
+     * same way it does on a pending manager card today." A candidate carries no ratings itself -
+     * it is not a manager row - so its ratings are the ones held by the live profile it has been
+     * matched to.
+     *
+     * <p>Here rather than in {@code ManagerDiscoveryService} because the review repository lives
+     * on this side, and threading a second repository into the discovery service would have
+     * changed its constructor and every test that builds one, to reach a projection this class
+     * already produces for the queue above.
+     *
+     * @param adminId the admin asking, so withheld ratings are included exactly as they are in the
+     *                pending queue; an admin deciding about a manager must see the ratings that
+     *                are most likely to be the reason they are in the queue
+     */
+    public Future<java.util.Map<Long, JsonArray>> ratingsForManagers(
+            java.util.List<Long> managerIds, UUID adminId) {
+        if (managerIds == null || managerIds.isEmpty()) {
+            return Future.succeededFuture(java.util.Map.of());
+        }
+        return reviewRepo.findByManagers(managerIds, PENDING_QUEUE_RATINGS_PER_ROW, adminId, true)
+            .map(rows -> {
+                java.util.Map<Long, JsonArray> byManager = new java.util.LinkedHashMap<>();
+                for (Row r : rows) {
+                    byManager.computeIfAbsent(r.getLong("manager_id"), k -> new JsonArray())
+                        .add(ManagerService.buildReviewJson(r, adminId));
+                }
+                return byManager;
             });
     }
 
