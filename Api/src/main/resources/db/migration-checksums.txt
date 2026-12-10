@@ -165,3 +165,4 @@ V131__career_history_source_ref.sql  2113488490
 V132__identity_resolution_attempts.sql  737545433
 V133__manager_title_fallback.sql  -179378086
 V134__clear_guessed_manager_logo_snapshots.sql  919234879
+V135__candidate_roles.sql  1854521936

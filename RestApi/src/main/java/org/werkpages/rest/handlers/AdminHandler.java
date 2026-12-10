@@ -1090,6 +1090,54 @@ public class AdminHandler {
         }, "A revision is required, so that two admins cannot both act on the same row");
     }
 
+    /**
+     * An admin edits one role of a candidate's trajectory: its dates, or whether it is real.
+     *
+     * <p>The role id is in the path and is checked against the candidate in the service, not
+     * trusted: an id from somebody else's card would otherwise edit their trajectory through a
+     * URL that looks perfectly ordinary.
+     */
+    public void handleDiscoveryEditRole(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            long roleId;
+            try {
+                roleId = Long.parseLong(ctx.pathParam("roleId"));
+            } catch (NumberFormatException notANumber) {
+                return null;
+            }
+            java.time.LocalDate start;
+            java.time.LocalDate end;
+            try {
+                start = parseDay(body == null ? null : body.getString("startDate"));
+                end   = parseDay(body == null ? null : body.getString("endDate"));
+            } catch (java.time.format.DateTimeParseException bad) {
+                return null;
+            }
+            return discovery.adminEditRole(id, roleId,
+                body == null ? null : body.getString("state"),
+                start, end, adminId, body == null ? null : body.getString("note"));
+        }, "A numeric role id is required, and dates must be yyyy-mm-dd");
+    }
+
+    /** An admin says which role came before which. Nothing in a search says. */
+    public void handleDiscoveryReorderRoles(RoutingContext ctx) {
+        discoveryAction(ctx, (id, adminId, body) -> {
+            io.vertx.core.json.JsonArray given = body == null ? null : body.getJsonArray("roleIds");
+            if (given == null || given.isEmpty()) return null;
+            java.util.List<Long> roleIds = new java.util.ArrayList<>();
+            for (Object o : given) {
+                if (!(o instanceof Number n)) return null;
+                roleIds.add(n.longValue());
+            }
+            return discovery.adminReorderRoles(id, roleIds, adminId);
+        }, "roleIds must list every role of this candidate, in order");
+    }
+
+    /** An absent or empty date is not an error: a role with no known period is the usual case. */
+    private static java.time.LocalDate parseDay(String value) {
+        return value == null || value.isBlank() ? null : java.time.LocalDate.parse(value.trim());
+    }
+
     public void handleDiscoveryDismiss(RoutingContext ctx) {
         discoveryAction(ctx, (id, adminId, body) -> {
             Integer revision = body == null ? null : body.getInteger("revision");

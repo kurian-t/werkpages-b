@@ -10,6 +10,7 @@ import io.vertx.sqlclient.Tuple;
 import org.werkpages.repository.AiBudgetRepository;
 import org.werkpages.repository.CandidateDecisionRepository;
 import org.werkpages.repository.CandidateEvidenceRepository;
+import org.werkpages.repository.CandidateRoleRepository;
 import org.werkpages.repository.IdentitySuppressionRepository;
 import org.werkpages.repository.ManagerCandidateRepository;
 import org.werkpages.repository.ManagerRepository;
@@ -61,6 +62,12 @@ public class ManagerDiscoveryService {
     private final ManagerRepository managers;
     private final AdminService adminService;
     private final CandidateResearchService research;
+    /*
+      Constructed here rather than injected, deliberately. Threading another repository through
+      the constructor would change every call site and every test that builds this service, to
+      reach a table only this class writes.
+    */
+    private final CandidateRoleRepository roles;
 
     public ManagerDiscoveryService(Pool pool, SearchObservationRepository observations,
                                    ManagerCandidateRepository candidates,
@@ -79,6 +86,7 @@ public class ManagerDiscoveryService {
         this.managers = managers;
         this.adminService = adminService;
         this.research = research;
+        this.roles = new CandidateRoleRepository(pool);
     }
 
     /**
@@ -314,13 +322,42 @@ public class ManagerDiscoveryService {
 
                 return candidate.compose(row -> {
                     long id = row.getLong("id");
+                    /*
+                      THE MEMBERSHIP IDS, kept, because the ROLE this sighting describes is linked
+                      to them. "There may be many searches for each different role", so a role is
+                      a group and these are what put a search inside one.
+                    */
+                    List<Long> memberships = new java.util.ArrayList<>();
                     Future<Void> appends = Future.succeededFuture();
                     for (CandidateAssembly.Observed o : subject) {
                         appends = appends.compose(ignored -> candidates.appendObservation(
-                            conn, id, o.id(), o.kind().wireName(), o.fieldsBorne(),
-                            o.observedAt(), o.episodeToken(), o.searchAttemptId()));
+                                conn, id, o.id(), o.kind().wireName(), o.fieldsBorne(),
+                                o.observedAt(), o.episodeToken(), o.searchAttemptId())
+                            .map(membershipId -> {
+                                if (membershipId != null) memberships.add(membershipId);
+                                return null;
+                            }));
                     }
                     return appends
+                        /*
+                          AND THE ROLE IT DESCRIBED.
+
+                          A candidate held one company and one title, so two employers in the
+                          searches became a conflict flag on a single field rather than two jobs,
+                          and publication threw the second away: publishAs wrote one manager row
+                          and no career history at all. Asked for directly - "what if part of
+                          consolidating the manager meant recognizing two separate roles, both of
+                          which could belong to the manager... I don't want surprises once I
+                          approve."
+
+                          Proposed, never accepted: assembling a role is the pipeline noticing an
+                          employer, not a decision that the person held that job.
+                        */
+                        .compose(done -> roles.upsertFromSighting(conn, id,
+                                reconciled.value(F_COMPANY), reconciled.value(F_TITLE)))
+                        .compose(role -> role == null
+                            ? Future.succeededFuture()
+                            : roles.linkObservations(conn, role.getLong("id"), memberships))
                         /*
                           AND THE VALUES IT CARRIED, FOLDED IN.
 
@@ -1063,7 +1100,9 @@ public class ManagerDiscoveryService {
                                    null, null, null, titleIsFallback)
                 .compose(managerRow -> {
                     long managerId = managerRow.getLong("id");
-                    return candidates.markApproved(conn, id, revision, managerId, policy.version())
+                    return writeAcceptedRoles(conn, id, managerId)
+                        .compose(written -> candidates.markApproved(conn, id, revision, managerId,
+                                                                    policy.version()))
                         .compose(updated -> {
                             if (updated == null) {
                                 /*
@@ -1080,7 +1119,18 @@ public class ManagerDiscoveryService {
                                 .map(done -> managerId);
                         });
                 }))
-            .compose(managerId -> adminService.applyApproval(managerId, null, null)
+            /*
+              adminService IS NULLABLE, and the career history is already written.
+
+              This service is constructed without an AdminService wherever approval is not needed,
+              the integration harness included, and the roles and the manager row are committed by
+              the transaction above. Throwing here would lose a successful publication to a
+              missing collaborator; leaving the manager pending is what every other failure of
+              this step already does, and healUnpublishedApprovals finds it later.
+            */
+            .compose(managerId -> adminService == null
+                ? Future.succeededFuture(false)
+                : adminService.applyApproval(managerId, null, null)
                 .map(published -> true)
                 .recover(failure -> {
                     /*
@@ -2043,8 +2093,34 @@ public class ManagerDiscoveryService {
                     adminUserId == null || liveIds.isEmpty() || adminService == null
                         ? Future.succeededFuture(java.util.Map.of())
                         : adminService.ratingsForManagers(liveIds, adminUserId);
-                return ratings.compose(byManager ->
-                       candidates.countsByState().map(counts -> {
+                /*
+                  THE TRAJECTORY, WITH THE PAGE. Each card draws every role it knows about, so a
+                  query per card would be a round trip per row of the queue to show something
+                  nobody has clicked.
+                */
+                return ratings.compose(byManager -> roles.ofCandidates(ids).compose(roleRows -> {
+                List<Long> roleIds = new java.util.ArrayList<>();
+                for (Row role : roleRows) roleIds.add(role.getLong("id"));
+                return roles.membershipsOfRoles(roleIds).compose(searchesByRole -> {
+                java.util.Map<Long, io.vertx.core.json.JsonArray> byCandidate =
+                    new java.util.LinkedHashMap<>();
+                for (Row role : roleRows) {
+                    /*
+                      WHICH SEARCHES BEAR ON THIS ROLE. "There may be many searches for each
+                      different role", so the card hangs them under the role rather than in one
+                      flat list where nothing says which job each one was about.
+                    */
+                    JsonObject json = roleJson(role);
+                    io.vertx.core.json.JsonArray mine = new io.vertx.core.json.JsonArray();
+                    for (Long m : searchesByRole.getOrDefault(role.getLong("id"), List.of())) {
+                        mine.add(m);
+                    }
+                    json.put("searchIds", mine);
+                    byCandidate.computeIfAbsent(role.getLong("candidate_id"),
+                                                k -> new io.vertx.core.json.JsonArray())
+                               .add(json);
+                }
+                return candidates.countsByState().map(counts -> {
             io.vertx.core.json.JsonArray out = new io.vertx.core.json.JsonArray();
             for (Row r : found) {
                 JsonObject summary = candidateSummary(r);
@@ -2052,6 +2128,9 @@ public class ManagerDiscoveryService {
                 summary.put("observations",
                             searches.getOrDefault(r.getLong("id"),
                                                   new io.vertx.core.json.JsonArray()));
+                summary.put("roles",
+                            byCandidate.getOrDefault(r.getLong("id"),
+                                                     new io.vertx.core.json.JsonArray()));
                 summary.put("matchedPendingManagerId",
                             match == null ? null : match.getLong("pending_manager_id"));
                 summary.put("matchedLiveManagerId",
@@ -2101,6 +2180,8 @@ public class ManagerDiscoveryService {
                   mistake the three lists exist to stop.
                 */
                 .put("needsYouTotal", needsYou);
+            });
+            });
             }));
             });
         });
@@ -2134,11 +2215,17 @@ public class ManagerDiscoveryService {
 
             return Future.all(List.of(candidates.observationsOf(candidateId),
                                       decisions.historyOf(candidateId),
-                                      evidenceRows))
+                                      evidenceRows,
+                                      /* The trajectory, so an edit's response redraws it. */
+                                      roles.ofCandidate(candidateId)))
                 .map(composite -> {
                     List<Row> membership = composite.resultAt(0);
                     List<Row> history    = composite.resultAt(1);
                     List<Row> found      = composite.resultAt(2);
+                    List<Row> roleRows   = composite.resultAt(3);
+
+                    io.vertx.core.json.JsonArray trajectory = new io.vertx.core.json.JsonArray();
+                    for (Row role : roleRows) trajectory.add(roleJson(role));
 
                     io.vertx.core.json.JsonArray observed = new io.vertx.core.json.JsonArray();
                     for (Row m : membership) {
@@ -2194,6 +2281,7 @@ public class ManagerDiscoveryService {
                     return candidateSummary(candidate)
                         .put("observations", observed)
                         .put("evidence", evidenced)
+                        .put("roles", trajectory)
                         .put("decisions", decided);
                 });
         });
@@ -2289,6 +2377,76 @@ public class ManagerDiscoveryService {
                 return Future.failedFuture(ServiceException.notFound("Candidate not found"));
             }
             return refuseIfClosed(candidate).map(ignored -> candidate);
+        });
+    }
+
+    /**
+     * Writes the accepted roles onto the published manager, in the same transaction.
+     *
+     * <p>This is the whole of "no surprises once I approve". Before it, publication called
+     * {@code createPending} with one title and one company and wrote NO career history at all, so
+     * everything the queue had shown about a second employment was discarded the instant anybody
+     * pressed Publish. What the card shows is now what approval publishes.
+     *
+     * <h2>Accepted only</h2>
+     *
+     * <p>A {@code proposed} role is one nobody has looked at and a {@code removed} one is a role
+     * an admin has rejected. Publishing either would be the surprise this exists to remove.
+     *
+     * <h2>An employer the platform does not hold REFUSES</h2>
+     *
+     * <p>Not skips. The platform has exactly one company-creation path - {@code
+     * companyRepo.findOrCreate}, reached from the manager-creation flows - and inventing a
+     * company here would be a second source of truth publishing a company nobody verified
+     * (CLAUDE.md section 19). Skipping instead would silently drop the employment, which is the
+     * defect {@code adminAssociate} already had and already answers this way. So the admin is
+     * told which employer is missing, and because this runs inside the publication transaction,
+     * nothing at all is written.
+     */
+    private Future<Void> writeAcceptedRoles(SqlConnection conn, long candidateId, long managerId) {
+        return roles.acceptedOf(candidateId).compose(accepted -> {
+            if (accepted.isEmpty()) return Future.succeededFuture();
+            Future<Void> chain = Future.succeededFuture();
+            for (Row role : accepted) {
+                String company = role.getString("company");
+                String stated  = role.getString("title");
+                String title   = stated == null || stated.isBlank() ? TITLE_FALLBACK : stated;
+                java.time.LocalDate start = role.getLocalDate("start_date");
+                java.time.LocalDate end   = role.getLocalDate("end_date");
+                /*
+                  period_known is TRUE only when somebody actually established the period. The
+                  dates carry date_source on the candidate's side - 'evidence' where research
+                  found a page stating them, 'admin' where a person decided - and an undated
+                  employment is the honest record of what is known, not a gap to fill in.
+                */
+                boolean periodKnown = start != null || end != null;
+                chain = chain.compose(ignored -> conn.preparedQuery("""
+                        WITH employer AS (
+                          SELECT id FROM companies
+                           WHERE lower(btrim(name)) = lower(btrim($2))
+                           LIMIT 1
+                        )
+                        INSERT INTO career_history
+                            (manager_id, company, company_id, title, start_date, end_date,
+                             period_known, state, source)
+                        SELECT $1, $2, employer.id, $3, $4, $5, $6, 'accepted', 'discovery'
+                          FROM employer
+                        RETURNING id
+                        """)
+                    .execute(Tuple.of(managerId, company, title,
+                                      start == null ? null : start.atStartOfDay()
+                                            .atOffset(java.time.ZoneOffset.UTC),
+                                      end == null ? null : end.atStartOfDay()
+                                            .atOffset(java.time.ZoneOffset.UTC),
+                                      periodKnown))
+                    .compose(rs -> rs.rowCount() == 0
+                        ? Future.failedFuture(ServiceException.badRequest(
+                            "This cannot be published yet: there is no company on the platform "
+                          + "called \"" + company + "\", and one is not invented here. Add that "
+                          + "employer first, or remove that role."))
+                        : Future.succeededFuture()));
+            }
+            return chain;
         });
     }
 
@@ -2424,6 +2582,103 @@ public class ManagerDiscoveryService {
                             .map(done -> candidateSummary(updated));
                     }));
         });
+    }
+
+    /**
+     * An admin edits one role of the trajectory: its period, or whether it is real.
+     *
+     * <p>Asked for in these words: "on the admin panel I would need a way to remove a role", and
+     * "the admin should be able to add dates on the roles", because "search does not ever add
+     * dates - so AI would need to surface whatever it can within its constraints. But if it
+     * can't surface any dates, then a human has to make a call."
+     *
+     * <p>Removal is a STATE, not a delete. The next search naming that employer would recreate a
+     * deleted row, so an admin's "that is not them" would quietly come undone; a kept row is a
+     * decision the assembly can see.
+     *
+     * @param state  accepted, removed, or null to leave it alone
+     * @param start  null with {@code end} null clears the period back to unknown
+     */
+    public Future<JsonObject> adminEditRole(long candidateId, long roleId, String state,
+                                            java.time.LocalDate start, java.time.LocalDate end,
+                                            UUID adminUserId, String note) {
+        if (state != null
+            && !CandidateRoleRepository.STATE_ACCEPTED.equals(state)
+            && !CandidateRoleRepository.STATE_REMOVED.equals(state)
+            && !CandidateRoleRepository.STATE_PROPOSED.equals(state)) {
+            return Future.failedFuture(ServiceException.badRequest("Unknown role state."));
+        }
+        if (start != null && end != null && end.isBefore(start)) {
+            return Future.failedFuture(ServiceException.badRequest(
+                "That role would end before it started."));
+        }
+        return openCandidateOrRefuse(candidateId).compose(candidate ->
+            roles.ofCandidate(candidateId).compose(existing -> {
+                /*
+                  THE ROLE MUST BELONG TO THIS CANDIDATE. Checked rather than trusted: the role id
+                  comes off the page, and an id from another candidate's card would otherwise
+                  edit somebody else's trajectory through a URL that looks right.
+                */
+                boolean mine = existing.stream().anyMatch(r -> r.getLong("id") == roleId);
+                if (!mine) {
+                    return Future.failedFuture(ServiceException.badRequest(
+                        "That role does not belong to this candidate."));
+                }
+                String dateSource = start == null && end == null
+                    ? CandidateRoleRepository.DATES_UNKNOWN
+                    : CandidateRoleRepository.DATES_ADMIN;
+                return pool.withTransaction(conn ->
+                    roles.setPeriod(conn, roleId, start, end, dateSource)
+                        .compose(after -> state == null
+                            ? Future.succeededFuture(after)
+                            : roles.setState(conn, roleId, state))
+                        .compose(after -> decisions.recordAdmin(conn, candidateId,
+                                candidate.getInteger("revision"),
+                                CandidateDecisionRepository.ACTION_CORRECT, adminUserId,
+                                PublicationPolicy.active().version(),
+                                (note == null || note.isBlank()
+                                    ? "role " + roleId + " edited by an admin" : note)
+                                + (state == null ? "" : " (" + state + ")")
+                                + (start == null && end == null
+                                    ? "" : " [" + start + " to " + end + "]"), null)
+                            .map(done -> after)))
+                    .compose(after -> adminCandidate(candidateId));
+            }));
+    }
+
+    /**
+     * An admin says which role came before which.
+     *
+     * <p>"I would need a way to... edit which role came before the last." Nothing in a search says
+     * what order somebody held their jobs in, and dates are frequently unknown, so the order is a
+     * judgement and this is where it is recorded.
+     */
+    public Future<JsonObject> adminReorderRoles(long candidateId, List<Long> roleIds,
+                                                UUID adminUserId) {
+        if (roleIds == null || roleIds.isEmpty()) {
+            return Future.failedFuture(ServiceException.badRequest("Name the roles, in order."));
+        }
+        return openCandidateOrRefuse(candidateId).compose(candidate ->
+            roles.ofCandidate(candidateId).compose(existing -> {
+                java.util.Set<Long> held = new java.util.HashSet<>();
+                for (Row r : existing) held.add(r.getLong("id"));
+                if (!held.containsAll(roleIds) || roleIds.size() != held.size()) {
+                    /*
+                      EVERY ROLE, EXACTLY ONCE. A partial list would leave the roles it omits
+                      sharing positions with the ones it moved, and the resulting order would
+                      depend on insertion id rather than on anybody's decision.
+                    */
+                    return Future.failedFuture(ServiceException.badRequest(
+                        "Send every role of this candidate exactly once, in the wanted order."));
+                }
+                return pool.withTransaction(conn -> roles.reorder(conn, candidateId, roleIds)
+                        .compose(moved -> decisions.recordAdmin(conn, candidateId,
+                            candidate.getInteger("revision"),
+                            CandidateDecisionRepository.ACTION_CORRECT, adminUserId,
+                            PublicationPolicy.active().version(),
+                            "roles reordered by an admin: " + roleIds, null)))
+                    .compose(done -> adminCandidate(candidateId));
+            }));
     }
 
     public Future<JsonObject> adminDismiss(long candidateId, int revision, UUID adminUserId,
@@ -2804,7 +3059,9 @@ public class ManagerDiscoveryService {
                                    null, null, null, titleIsFallback)
                 .compose(managerRow -> {
                     long managerId = managerRow.getLong("id");
-                    return candidates.markApproved(conn, id, revision, managerId, policy.version())
+                    return writeAcceptedRoles(conn, id, managerId)
+                        .compose(written -> candidates.markApproved(conn, id, revision, managerId,
+                                                                    policy.version()))
                         .compose(updated -> {
                             if (updated == null) {
                                 return Future.failedFuture(new StaleDecision(id, revision));
@@ -2818,7 +3075,18 @@ public class ManagerDiscoveryService {
                                 .map(done -> managerId);
                         });
                 }))
-            .compose(managerId -> adminService.applyApproval(managerId, null, null)
+            /*
+              adminService IS NULLABLE, and the career history is already written.
+
+              This service is constructed without an AdminService wherever approval is not needed,
+              the integration harness included, and the roles and the manager row are committed by
+              the transaction above. Throwing here would lose a successful publication to a
+              missing collaborator; leaving the manager pending is what every other failure of
+              this step already does, and healUnpublishedApprovals finds it later.
+            */
+            .compose(managerId -> adminService == null
+                ? Future.succeededFuture(false)
+                : adminService.applyApproval(managerId, null, null)
                 .map(published -> true)
                 .recover(failure -> {
                     System.err.println("candidate " + id + " created manager " + managerId
@@ -2866,6 +3134,30 @@ public class ManagerDiscoveryService {
             */
             .put("payload", m.getJsonObject("payload"))
             .put("payloadExpired", m.getJsonObject("payload") == null);
+    }
+
+    /**
+     * One role as the admin surfaces show it.
+     *
+     * <p>{@code dateSource} travels with the dates rather than being inferred from their
+     * presence, because "nobody knows", "a person decided" and "a page said so" are three
+     * different claims about the same two fields, and a trajectory that cannot tell them apart
+     * invites an admin to trust a guess.
+     */
+    private static JsonObject roleJson(Row r) {
+        return new JsonObject()
+            .put("id", r.getLong("id"))
+            .put("company", r.getString("company"))
+            .put("title", r.getString("title"))
+            .put("startDate", r.getLocalDate("start_date") == null
+                              ? null : String.valueOf(r.getLocalDate("start_date")))
+            .put("endDate", r.getLocalDate("end_date") == null
+                            ? null : String.valueOf(r.getLocalDate("end_date")))
+            .put("dateSource", r.getString("date_source"))
+            .put("ordinal", r.getInteger("ordinal"))
+            .put("state", r.getString("state"))
+            .put("searchCount", r.getColumnIndex("search_count") >= 0
+                                ? r.getInteger("search_count") : null);
     }
 
     /** The summary shape every admin list and the detail view share, so they cannot drift. */

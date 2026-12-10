@@ -262,7 +262,7 @@ public class ManagerCandidateRepository {
      * after a crash, and a second membership row would double {@code distinct_sessions} and inflate
      * the count that ranks spelling variants.
      */
-    public Future<Void> appendObservation(SqlConnection conn, long candidateId, Long observationId,
+    public Future<Long> appendObservation(SqlConnection conn, long candidateId, Long observationId,
                                           String observedKind, List<String> fieldsBorne,
                                           java.time.OffsetDateTime observedAt, UUID episodeToken,
                                           UUID searchAttemptId) {
@@ -272,13 +272,24 @@ public class ManagerCandidateRepository {
                   (candidate_id, observation_id, observed_kind, fields_borne, observed_at,
                    episode_token, search_attempt_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                /*
+                  DO UPDATE RATHER THAN DO NOTHING, for the id alone.
+
+                  The row is already correct and nothing about it changes; touching contributed_at
+                  is the cheapest way to make the statement RETURN on the conflict branch, and the
+                  caller needs the membership id either way - it is what links this search to the
+                  ROLE it bears on. DO NOTHING returns no row, so a replayed batch would have
+                  silently contributed no role.
+                */
                 ON CONFLICT (candidate_id, observation_id)
-                  WHERE observation_id IS NOT NULL DO NOTHING
+                  WHERE observation_id IS NOT NULL
+                DO UPDATE SET contributed_at = candidate_observations.contributed_at
+                RETURNING id
                 """)
             .execute(Tuple.of(candidateId, observationId, observedKind,
                               fieldsBorne.toArray(new String[0]), observedAt,
                               episodeToken, searchAttemptId))
-            .mapEmpty();
+            .map(rows -> rows.iterator().hasNext() ? rows.iterator().next().getLong("id") : null);
     }
 
     /** A candidate's membership rows, which outlive the observations themselves. */
@@ -321,7 +332,7 @@ public class ManagerCandidateRepository {
                  WHERE co.candidate_id = ANY($1)
                  ORDER BY co.candidate_id, co.observed_at, co.id
                 """)
-            .execute(Tuple.of(candidateIds.toArray(new Long[0])))
+            .execute(Tuple.of((Object) candidateIds.toArray(new Long[0])))
             .map(ManagerCandidateRepository::rowList);
     }
 
@@ -798,7 +809,7 @@ public class ManagerCandidateRepository {
                         )
                  GROUP BY c.id
                 """)
-            .execute(Tuple.of(candidateIds.toArray(new Long[0])))
+            .execute(Tuple.of((Object) candidateIds.toArray(new Long[0])))
             .map(rows -> {
                 Map<Long, Row> out = new LinkedHashMap<>();
                 for (Row r : rows) out.put(r.getLong("candidate_id"), r);

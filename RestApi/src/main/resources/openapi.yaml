@@ -6637,6 +6637,93 @@ paths:
         '409': { description: The candidate has changed since it was loaded }
         '503': { description: Manager discovery not configured }
 
+  /api/admin/discovery/candidates/{id}/roles/{roleId}:
+    post:
+      operationId: adminDiscoveryEditCandidateRole
+      summary: Edit one role of a candidate's trajectory (admin only).
+      description: >
+        Sets a role's period or marks it accepted or removed. Searches never carry dates, so a
+        period is either something research established with evidence behind it or something a
+        person decided; sending neither date clears it back to unknown, which is the ordinary
+        state. Removal is a state rather than a delete, because the next search naming that
+        employer would otherwise recreate a role an admin has rejected.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+        - in: path
+          name: roleId
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                state:     { type: string, enum: [proposed, accepted, removed], nullable: true }
+                startDate: { type: string, format: date, nullable: true }
+                endDate:   { type: string, format: date, nullable: true }
+                note:      { type: string, maxLength: 500, nullable: true }
+      responses:
+        '200':
+          description: The candidate, with its trajectory as it now stands
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Unknown state, a malformed date, an end before a start, or a role belonging to another candidate" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
+  # NOT /roles/order. A literal segment under a templated one is ambiguous to the OpenAPI
+  # router: it matched /roles/{roleId} first, tried to validate "order" as an int64 role id, and
+  # answered 400 before the handler ran. Reported from the browser the first time an arrow was
+  # pressed. A distinct path cannot collide.
+  /api/admin/discovery/candidates/{id}/role-order:
+    post:
+      operationId: adminDiscoveryReorderCandidateRoles
+      summary: Put a candidate's roles in order, earliest first (admin only).
+      description: >
+        Nothing in a search says which job somebody held first, and dates are frequently unknown,
+        so the order is a judgement and this records it. Every role of the candidate must be sent
+        exactly once: a partial list would leave the omitted roles sharing positions with the
+        moved ones.
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roleIds]
+              properties:
+                roleIds:
+                  type: array
+                  items: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The candidate, with its trajectory in the new order
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { description: "Not every role of this candidate, exactly once" }
+        '401': { description: Not signed in }
+        '403': { description: Not an admin }
+        '404': { description: Candidate not found }
+        '503': { description: Manager discovery not configured }
+
   /api/admin/discovery/candidates/{id}/associate:
     post:
       operationId: adminDiscoveryAssociateCandidate

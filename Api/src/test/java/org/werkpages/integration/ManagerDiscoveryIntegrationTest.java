@@ -1630,6 +1630,273 @@ class ManagerDiscoveryIntegrationTest {
         throw new AssertionError("candidate " + candidateId + " was not in the needs-you queue");
     }
 
+    // ── the trajectory ───────────────────────────────────────────────────────
+
+    /**
+     * Two employers in the searches become two ROLES, not a conflict on one field.
+     *
+     * <p>Asked for in these words: "what if part of consolidating the manager meant recognizing
+     * two separate roles, both of which could belong to the manager?" Before this a candidate held
+     * one company and one title, so the second employer became {@code variants: 2} with a conflict
+     * flag and the only tool was Split - which breaks one person into two candidates, the opposite
+     * of what somebody with two jobs needs.
+     */
+    @Test
+    @DisplayName("two employers across sightings become two roles on one candidate")
+    void twoEmployersBecomeTwoRoles() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental", "Practice Manager"));
+        await(roleRepo().upsertFromSighting(null, id, "Caldwell Freight", "Depot Supervisor"));
+
+        var trajectory = candidateInQueue(id, admin).getJsonArray("roles");
+        assertEquals(2, trajectory.size());
+        assertEquals("Northbridge Dental", trajectory.getJsonObject(0).getString("company"));
+        assertEquals("proposed", trajectory.getJsonObject(0).getString("state"),
+            "assembling a role is noticing an employer, not deciding somebody held that job");
+        assertNull(trajectory.getJsonObject(0).getString("startDate"),
+            "searches carry no dates, so a role has none until research or a person supplies one");
+    }
+
+    /**
+     * A role is a GROUP of searches, so the fifth search for one job joins the first four.
+     *
+     * <p>"There may be many searches for each different role." Keyed on the normalised employer
+     * and title, so two spellings of one employer land on one role rather than making a second.
+     */
+    @Test
+    @DisplayName("more searches for the same job join the role rather than making another")
+    void repeatedSightingsJoinOneRole() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental", "Practice Manager"));
+        await(roleRepo().upsertFromSighting(null, id, "  northbridge   DENTAL ", "practice manager"));
+
+        assertEquals(1, candidateInQueue(id, admin).getJsonArray("roles").size(),
+            "spelling is not a second job");
+    }
+
+    /**
+     * An admin sets a period by hand, and the record says a person decided it.
+     *
+     * <p>"Search does not ever add dates - so AI would need to surface whatever it can within its
+     * constraints. But if it can't surface any dates, then a human has to make a call. The admin
+     * should be able to add dates on the roles."
+     *
+     * <p>{@code dateSource} is asserted because it is the whole reason the column exists: a date
+     * somebody chose and a date a page stated are different claims, and a trajectory that cannot
+     * tell them apart invites an admin to approve a guess as a fact.
+     */
+    @Test
+    @DisplayName("an admin sets a role's dates, and they are recorded as an admin's decision")
+    void anAdminSetsRoleDates() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long roleId = await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental",
+                                                          "Practice Manager")).getLong("id");
+
+        JsonObject after = await(discovery.adminEditRole(id, roleId, "accepted",
+            java.time.LocalDate.parse("2019-04-01"), java.time.LocalDate.parse("2023-09-30"),
+            admin, "they told us on the phone"));
+
+        JsonObject role = after.getJsonArray("roles").getJsonObject(0);
+        assertEquals("2019-04-01", role.getString("startDate"));
+        assertEquals("2023-09-30", role.getString("endDate"));
+        assertEquals("admin", role.getString("dateSource"));
+        assertEquals("accepted", role.getString("state"));
+
+        /*
+          AND THEY STICK. Asked for directly: "make sure the dates stick/are saved when the admin
+          clicks save." The response above is built from a re-read, but the card draws from the
+          QUEUE, which is a different projection - so a date that survived one and not the other
+          would look saved until the page was reloaded.
+        */
+        JsonObject reloaded = candidateInQueue(id, admin).getJsonArray("roles").getJsonObject(0);
+        assertEquals("2019-04-01", reloaded.getString("startDate"),
+            "the queue is what the card draws, so the date has to come back through it too");
+        assertEquals("2023-09-30", reloaded.getString("endDate"));
+        assertEquals("admin", reloaded.getString("dateSource"));
+
+        /*
+          A START WITH NO END IS AN OPEN ROLE, which is what the forms' "current" tick means. The
+          database refuses a date with no source and a source with no date, so this is the
+          combination that has to work rather than merely be allowed.
+        */
+        JsonObject open = await(discovery.adminEditRole(id, roleId, null,
+            java.time.LocalDate.parse("2019-04-01"), null, admin, "still there"))
+            .getJsonArray("roles").getJsonObject(0);
+        assertEquals("2019-04-01", open.getString("startDate"));
+        assertNull(open.getString("endDate"), "an open role has no end date");
+        assertEquals("admin", open.getString("dateSource"));
+
+        /* Clearing both puts it back to honestly unknown, which is the ordinary state. */
+        JsonObject cleared = await(discovery.adminEditRole(id, roleId, null, null, null,
+                                                           admin, null));
+        JsonObject blank = cleared.getJsonArray("roles").getJsonObject(0);
+        assertNull(blank.getString("startDate"));
+        assertEquals("unknown", blank.getString("dateSource"));
+    }
+
+    /** An end before a start is not a period, and is refused before it reaches the database. */
+    @Test
+    @DisplayName("a role cannot be made to end before it started")
+    void aRoleCannotEndBeforeItStarts() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long roleId = await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental",
+                                                          "Practice Manager")).getLong("id");
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminEditRole(id, roleId, null,
+                java.time.LocalDate.parse("2023-01-01"), java.time.LocalDate.parse("2019-01-01"),
+                admin, null)));
+        assertTrue(String.valueOf(refused.getMessage()).contains("end before it started"),
+            String.valueOf(refused.getMessage()));
+    }
+
+    /**
+     * A role id from somebody else's card does not edit their trajectory.
+     *
+     * <p>The id comes off the page, so it is checked against the candidate rather than trusted. A
+     * URL that looks perfectly ordinary would otherwise reach another person's record.
+     */
+    @Test
+    @DisplayName("a role belonging to another candidate is refused")
+    void aRoleFromAnotherCandidateIsRefused() throws Exception {
+        UUID admin = seedUser();
+        long mine     = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                      DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long somebody = seedCandidate("Sam Oduya", "Caldwell Freight", "Depot Supervisor",
+                                      DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long theirRole = await(roleRepo().upsertFromSighting(null, somebody, "Caldwell Freight",
+                                                             "Depot Supervisor")).getLong("id");
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminEditRole(mine, theirRole, "removed", null, null,
+                                                admin, null)));
+        assertTrue(String.valueOf(refused.getMessage()).contains("does not belong"),
+            String.valueOf(refused.getMessage()));
+    }
+
+    /**
+     * An admin says which role came before which.
+     *
+     * <p>"I would need a way to... edit which role came before the last." Nothing in a search says
+     * the order and most roles have no dates, so the order is a judgement and this records it.
+     */
+    @Test
+    @DisplayName("an admin reorders the trajectory, and the order sticks")
+    void anAdminReordersTheTrajectory() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long first  = await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental",
+                                                          "Practice Manager")).getLong("id");
+        long second = await(roleRepo().upsertFromSighting(null, id, "Caldwell Freight",
+                                                          "Depot Supervisor")).getLong("id");
+
+        JsonObject after = await(discovery.adminReorderRoles(id, List.of(second, first), admin));
+        var trajectory = after.getJsonArray("roles");
+        assertEquals(Long.valueOf(second), trajectory.getJsonObject(0).getLong("id"));
+        assertEquals(Long.valueOf(first),  trajectory.getJsonObject(1).getLong("id"));
+    }
+
+    /** A partial order would leave the omitted roles sharing positions with the moved ones. */
+    @Test
+    @DisplayName("reordering must name every role exactly once")
+    void reorderingMustNameEveryRole() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long first = await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental",
+                                                         "Practice Manager")).getLong("id");
+        await(roleRepo().upsertFromSighting(null, id, "Caldwell Freight", "Depot Supervisor"));
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminReorderRoles(id, List.of(first), admin)));
+        assertTrue(String.valueOf(refused.getMessage()).contains("exactly once"),
+            String.valueOf(refused.getMessage()));
+    }
+
+    /**
+     * PUBLISHING WRITES THE ACCEPTED ROLES, which is the whole of "no surprises once I approve".
+     *
+     * <p>Before this, publication called {@code createPending} with one title and one company and
+     * wrote NO career history at all, so a second employment the queue had shown was discarded the
+     * moment anybody pressed Publish. A proposed role is one nobody has looked at and is NOT
+     * published, which is the other half of the same promise.
+     */
+    @Test
+    @DisplayName("publishing writes the accepted roles to career history, and only those")
+    void publishingWritesTheAcceptedRoles() throws Exception {
+        UUID admin = seedUser();
+        await(pool.preparedQuery(
+                "INSERT INTO companies (name, status) VALUES ($1, 'ghost'), ($2, 'ghost')")
+            .execute(Tuple.of("Northbridge Dental", "Caldwell Freight")));
+
+        long id = seedCandidate("Dana Whitcombe", "Northbridge Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long kept    = await(roleRepo().upsertFromSighting(null, id, "Northbridge Dental",
+                                                           "Practice Manager")).getLong("id");
+        await(roleRepo().upsertFromSighting(null, id, "Caldwell Freight", "Depot Supervisor"));
+        await(discovery.adminEditRole(id, kept, "accepted",
+            java.time.LocalDate.parse("2019-04-01"), null, admin, null));
+
+        JsonObject published = await(discovery.adminPublish(id, revisionOf(id), admin, "real"));
+        Long managerId = published.getLong("managerId");
+        assertNotNull(managerId, "publication creates the manager row");
+
+        var written = await(pool.preparedQuery("""
+                SELECT company, title, period_known, state, source
+                  FROM career_history WHERE manager_id = $1 ORDER BY company
+                """).execute(Tuple.of(managerId))
+            .map(rs -> { var out = new java.util.ArrayList<String>();
+                         for (Row r : rs) out.add(r.getString("company") + "|"
+                                                + r.getString("title") + "|"
+                                                + r.getBoolean("period_known") + "|"
+                                                + r.getString("state"));
+                         return out; }));
+
+        assertEquals(1, written.size(),
+            "only the accepted role is published; the proposed one nobody looked at is not");
+        assertEquals("Northbridge Dental|Practice Manager|true|accepted", written.get(0));
+    }
+
+    /**
+     * A role at an employer the platform does not hold REFUSES, rather than losing the employment.
+     *
+     * <p>The platform has exactly one company-creation path and inventing one here would be a
+     * second source of truth publishing a company nobody verified (CLAUDE.md section 19). Skipping
+     * would silently drop the employment, which is the surprise this whole table exists to remove.
+     * So the admin is told, and because it runs in the publication transaction, nothing is written.
+     */
+    @Test
+    @DisplayName("publishing refuses a role whose employer the platform does not hold")
+    void publishingRefusesAnUnknownEmployer() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Dana Whitcombe", "Nowhere Dental", "Practice Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+        long roleId = await(roleRepo().upsertFromSighting(null, id, "Nowhere Dental",
+                                                          "Practice Manager")).getLong("id");
+        await(discovery.adminEditRole(id, roleId, "accepted", null, null, admin, null));
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminPublish(id, revisionOf(id), admin, "real")));
+        assertTrue(String.valueOf(refused.getMessage()).contains("Nowhere Dental"),
+            String.valueOf(refused.getMessage()));
+
+        assertEquals("needs_admin_review", stateOf(id),
+            "the whole publication is rolled back, so the candidate is untouched");
+    }
+
+    private static org.werkpages.repository.CandidateRoleRepository roleRepo() {
+        return new org.werkpages.repository.CandidateRoleRepository(pool);
+    }
+
     private static long seedCandidate(String name, String company, String title,
                                       DiscoveryTypes.CandidateState state) throws Exception {
         JsonObject fields = new JsonObject()
