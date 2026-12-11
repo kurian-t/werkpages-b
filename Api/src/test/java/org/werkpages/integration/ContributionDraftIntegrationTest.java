@@ -51,9 +51,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ContributionDraftIntegrationTest {
 
-    @Container
-    static final PostgreSQLContainer<?> postgres =
-        new PostgreSQLContainer<>("postgres:16-alpine").withDatabaseName("wp_drafts");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static final SharedPostgres.Db postgres = SharedPostgres.databaseFor(ContributionDraftIntegrationTest.class, "postgres:16-alpine");
 
     static Vertx vertx;
     static Pool pool;

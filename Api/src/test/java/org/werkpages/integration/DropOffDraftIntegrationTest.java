@@ -36,11 +36,8 @@ import org.werkpages.repository.GeoObservation;
 @Testcontainers
 class DropOffDraftIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(DropOffDraftIntegrationTest.class);
 
     static Pool              pool;
     static ManagerService    service;

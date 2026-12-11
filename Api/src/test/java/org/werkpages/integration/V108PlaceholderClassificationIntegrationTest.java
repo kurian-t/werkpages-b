@@ -59,11 +59,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class V108PlaceholderClassificationIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("v108_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.emptyDatabaseFor(V108PlaceholderClassificationIntegrationTest.class);
 
     static Pool pool;
 

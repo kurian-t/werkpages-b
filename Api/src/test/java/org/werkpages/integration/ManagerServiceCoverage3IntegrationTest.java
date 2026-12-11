@@ -35,11 +35,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class ManagerServiceCoverage3IntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(ManagerServiceCoverage3IntegrationTest.class);
 
     static Pool           pool;
     static ManagerService service;

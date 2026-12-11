@@ -44,9 +44,8 @@ import static org.mockito.Mockito.*;
 @Testcontainers
 class AiJobsIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(AiJobsIntegrationTest.class);
 
     static Pool pool;
     static MergeSuggestionsRepository suggestions;

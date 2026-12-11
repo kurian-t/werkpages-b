@@ -47,9 +47,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class S4EnforcementIntegrationTest {
 
-    @org.testcontainers.junit.jupiter.Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("s4_enforcement").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(S4EnforcementIntegrationTest.class);
 
     static Pool pool;
     static Vertx vertx;

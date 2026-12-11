@@ -61,11 +61,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class AccountErasureIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("account_erasure")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(AccountErasureIntegrationTest.class);
 
     static Pool pool;
     static UserRepository users;

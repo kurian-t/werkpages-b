@@ -54,9 +54,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class CareerStageAdminIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("career_stage_test").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(CareerStageAdminIntegrationTest.class);
 
     static Pool pool;
     static AdminService admin;

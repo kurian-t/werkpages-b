@@ -69,11 +69,8 @@ class PublishedAddressIndexIntegrationTest {
     /** A real Canadian address, in the published index and stable across releases. */
     private static final String ADDRESS = "55 Gould Street, Toronto";
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(PublishedAddressIndexIntegrationTest.class);
 
     static Pool pool;
     static ManagerService service;

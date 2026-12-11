@@ -48,9 +48,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 @Testcontainers
 class ManagerMatchingSpecIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("wp_match_test").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(ManagerMatchingSpecIntegrationTest.class);
 
     static Pool pool;
     static ManagerService service;

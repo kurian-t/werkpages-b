@@ -60,11 +60,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class RoleAwareSubmissionIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("role_aware_submission")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(RoleAwareSubmissionIntegrationTest.class);
 
     static Pool pool;
     static RoleAwareSubmissionService submissions;

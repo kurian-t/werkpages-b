@@ -46,9 +46,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class UnlinkRatingIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("wp_unlink").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(UnlinkRatingIntegrationTest.class);
 
     static Pool pool;
     static ReviewRepository reviewRepo;

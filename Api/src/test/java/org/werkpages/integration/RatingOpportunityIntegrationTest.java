@@ -58,11 +58,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class RatingOpportunityIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("rating_opportunities")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(RatingOpportunityIntegrationTest.class);
 
     static Pool pool;
     static RatingOpportunityService opportunities;

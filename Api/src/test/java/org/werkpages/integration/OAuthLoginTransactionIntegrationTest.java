@@ -58,11 +58,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class OAuthLoginTransactionIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("oauth_login_transactions")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(OAuthLoginTransactionIntegrationTest.class);
 
     static Pool pool;
     static OAuthTransactionRepository transactions;

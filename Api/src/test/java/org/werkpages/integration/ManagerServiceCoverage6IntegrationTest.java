@@ -34,9 +34,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 public class ManagerServiceCoverage6IntegrationTest {
 
-    @Container
-    static final PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:15")
-            .withDatabaseName("rmm").withUsername("rmm").withPassword("rmm");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static final SharedPostgres.Db pg = SharedPostgres.databaseFor(ManagerServiceCoverage6IntegrationTest.class, "postgres:15");
 
     static Pool pool;
     static ManagerService service;
@@ -51,7 +50,12 @@ public class ManagerServiceCoverage6IntegrationTest {
 
         PgConnectOptions opts = new PgConnectOptions()
                 .setHost(pg.getHost()).setPort(pg.getMappedPort(5432))
-                .setDatabase("rmm").setUser("rmm").setPassword("rmm");
+                /*
+                  ASKED FOR, NOT ASSUMED. These were the credentials this class's own container
+                  was built with; the container is shared now, so the names come from it.
+                */
+                .setDatabase(pg.getDatabaseName()).setUser(pg.getUsername())
+                .setPassword(pg.getPassword());
         pool = PgPool.pool(opts, new PoolOptions().setMaxSize(4));
 
         ManagerRepository managerRepo = new ManagerRepository(pool);

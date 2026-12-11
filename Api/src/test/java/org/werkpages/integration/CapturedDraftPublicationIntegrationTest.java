@@ -43,9 +43,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class CapturedDraftPublicationIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("draft_pub_test").withUsername("test").withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(CapturedDraftPublicationIntegrationTest.class);
 
     static Pool                 pool;
     static Vertx                vertx;

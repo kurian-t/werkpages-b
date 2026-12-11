@@ -45,11 +45,8 @@ import static org.mockito.Mockito.*;
 @DisplayName("The manager-discovery pipeline")
 class ManagerDiscoveryIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(ManagerDiscoveryIntegrationTest.class);
 
     static Pool pool;
     static SearchObservationRepository observations;

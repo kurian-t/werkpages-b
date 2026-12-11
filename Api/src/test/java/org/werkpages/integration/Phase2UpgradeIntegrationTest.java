@@ -56,11 +56,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class Phase2UpgradeIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_phase2_upgrade")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.emptyDatabaseFor(Phase2UpgradeIntegrationTest.class);
 
     static Pool pool;
 

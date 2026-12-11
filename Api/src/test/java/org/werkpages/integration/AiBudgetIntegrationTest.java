@@ -39,11 +39,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @DisplayName("The AI budget cap is enforced by the database")
 class AiBudgetIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("werkpages_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(AiBudgetIntegrationTest.class);
 
     static Pool pool;
     static AiBudgetRepository budget;

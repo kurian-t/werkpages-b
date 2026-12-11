@@ -30,14 +30,14 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class AdminCompanyRelationshipsIntegrationTest {
 
-    static PostgreSQLContainer<?> pg;
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db pg;
     static Pool pool;
     static AdminService admin;
 
     @BeforeAll
     static void setUp() {
-        pg = new PostgreSQLContainer<>("postgres:16-alpine");
-        pg.start();
+        pg = SharedPostgres.databaseFor(AdminCompanyRelationshipsIntegrationTest.class, "postgres:16-alpine");
         Flyway.configure().dataSource(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())
               .locations("classpath:db/migrations").load().migrate();
         PgConnectOptions opts = new PgConnectOptions()
@@ -50,9 +50,7 @@ class AdminCompanyRelationshipsIntegrationTest {
             new NotificationRepository(pool), new CompanyRepository(pool),
             new MergeSuggestionsRepository(pool), pool);
     }
-
-    @AfterAll
-    static void tearDown() { if (pg != null) pg.stop(); }
+    /* No tearDown: the container is shared, and stopping it would end the run. */
 
     @BeforeEach
     void clean() throws Exception {

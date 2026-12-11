@@ -40,11 +40,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Testcontainers
 class MaintenanceSweepIntegrationTest {
 
-    @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:15-alpine")
-        .withDatabaseName("sweep_test")
-        .withUsername("test")
-        .withPassword("test");
+    /* ONE shared container per image, one database per class. See SharedPostgres. */
+    static SharedPostgres.Db postgres = SharedPostgres.databaseFor(MaintenanceSweepIntegrationTest.class);
 
     static Pool             pool;
     static Vertx            vertx;
