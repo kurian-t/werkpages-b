@@ -2558,6 +2558,32 @@ public class ManagerService {
           scraped counter and nowhere else. The join also drops a weighted rating whose manager is
           not live, which the bare count over reviews included.
         */
+        /*
+          A WEIGHTED OPINION IS AN AUTHORED RATING CARRYING weight = TRUE, AND NOTHING WRITES ONE.
+
+          Read this before "correcting" the predicate, because it reads like a contradiction and is
+          not one. `weight` marks a PLACEHOLDER (V24), and V106 moved placeholders to
+          `origin = 'platform_example'` - so `origin = 'contributor' AND weight = TRUE` selects an
+          authored rating that someone marked weighted, which is a population the application never
+          produces: createSeedReview is the only writer of `weight = TRUE` and it writes
+          `user_id NULL`.
+
+          SO THE 0 ON THE ADMIN PANEL IS ARITHMETICALLY CORRECT AND PRODUCTIVELY USELESS. The tile
+          asks a question about a population that does not exist, and it will keep answering 0
+          until the product grows a notion of an opinion that counts for more than one. Reported as
+          wrong from the panel on 2026-12-13; the query is not what is wrong.
+
+          CHANGING WHAT IT COUNTS IS A PRODUCT DECISION, NOT A FIX, and two readings are available:
+          the genuine ratings (identical to Opinions Shared beside it, so the panel would show the
+          same number twice) or the placeholders still standing (distinct, useful, and what the
+          label literally describes). Four tests encode the current meaning, including the
+          organic-versus-import control in ManagerServiceCoverageIntegrationTest, so whichever is
+          chosen rewrites them. Left alone until it is chosen.
+
+          THE QUERY IS THEREFORE UNCHANGED, expiry window included. Nothing in it was wrong, so
+          there was nothing in it to fix, and a "simplification" of a clause this fixture-only
+          population never exercises would only have made the next reader trust the comment less.
+        */
         Future<Long> weightedOpinionsFuture = db.query("SELECT COUNT(*) FROM reviews r JOIN managers m ON r.manager_id = m.id WHERE " + ManagerSql.contributed("m") + " AND r.origin = 'contributor' AND r.weight = TRUE AND (r.weight_expires_on IS NULL OR r.weight_expires_on > CURRENT_DATE)")
             .execute().map(rows -> rows.iterator().next().getLong(0));
         Future<Long> seededManagersFuture = db.query("SELECT COUNT(*) FROM managers WHERE approval_status IN ('approved','ghost') AND external_id LIKE 'seed_%'")

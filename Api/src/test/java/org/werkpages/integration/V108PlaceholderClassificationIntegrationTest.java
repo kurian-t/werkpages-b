@@ -165,14 +165,36 @@ class V108PlaceholderClassificationIntegrationTest {
     void everyMisclassifiedPlaceholderIsNowAnExample() throws Exception {
         assertEquals(0L, countUnclassified(),
             "all three, not one: the correction is set-based and names no id");
-        for (long id : new long[]{managerOnlyPlaceholder, managerPlaceholderAndGenuine,
-                                  managerSecondCompany}) {
+        for (long id : new long[]{managerOnlyPlaceholder, managerSecondCompany}) {
             assertEquals("platform_example", await(pool.preparedQuery(
                     "SELECT origin FROM reviews WHERE manager_id = $1 AND weight").execute(
                         Tuple.of(id))
                 .map(rs -> rs.iterator().next().getString("origin"))),
                 "manager " + id + "'s placeholder must be reclassified");
         }
+        /*
+          AND THE THIRD ONE IS GONE ALTOGETHER, WHICH PROVES THE SAME THING MORE STRONGLY.
+
+          managerPlaceholderAndGenuine is the only one of the three holding a real rating as well,
+          and this setUpAll migrates to the head, not to V108 - so V136 runs too, and V136 removes
+          a placeholder from any profile that already holds a genuine live rating. That is the
+          repair the owner asked for after deleting such rows by hand.
+
+          The row's ABSENCE is evidence that V108 ran. V136 deletes on
+          `weight = TRUE AND origin = 'platform_example'`, and this row was inserted as
+          'contributor' with V108's classification trigger not yet in existence. Had V108 failed to
+          reclassify it, V136 would not have matched it and the count below would read 1.
+
+          Asserted as a count rather than by reading the row, because there is no row to read: that
+          is what the previous version of this loop did, and it failed with NoSuchElementException
+          the moment V136 landed.
+        */
+        long placeholdersLeft = await(pool.preparedQuery(
+                "SELECT COUNT(*) AS c FROM reviews WHERE manager_id = $1 AND weight").execute(
+                    Tuple.of(managerPlaceholderAndGenuine))
+            .map(rs -> rs.iterator().next().getLong("c")));
+        assertEquals(0L, placeholdersLeft,
+            "a profile holding a real rating keeps no placeholder: V108 classified it, V136 took it");
     }
 
     /** The rows are recoverable, which is what makes the rollback script real rather than a plan. */

@@ -382,12 +382,13 @@ class Phase2FreshInstallIntegrationTest {
           V134 clears the guessed logo snapshots that were outranking the company's own logo on
           every manager profile, and keeps the rows it overwrote in managers_logo_snapshot_backup.
 
-          THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129, 130, 134 and
-          now 135 - V135 adds candidate_roles, so a fresh install ends one version higher
-          during this work, which is the test doing its job: the head is asserted so that a
-          migration added without being thought about shows up here.
+          THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129, 130, 134, 135 and
+          now 136 - V136 retires a manager's placeholder rating the moment a genuine one becomes
+          visible, so a fresh install ends one version higher during this work, which is the test
+          doing its job: the head is asserted so that a migration added without being thought
+          about shows up here.
         */
-        assertEquals("135", await(pool.query("""
+        assertEquals("136", await(pool.query("""
                 SELECT version FROM flyway_schema_history
                  WHERE success AND version IS NOT NULL
                  ORDER BY installed_rank DESC LIMIT 1

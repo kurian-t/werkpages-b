@@ -355,6 +355,108 @@ class GhostSeedDeletionIntegrationTest {
             "and nothing is left behind holding a date - the row itself is gone");
     }
 
+    /**
+     * THE ANONYMOUS SUBMIT RETIRES IT TOO, AND IT DID NOT.
+     *
+     * <p>Reported from the admin panel: "when a user adds a real rating the fake one is not
+     * auto-deleting. I need to manually go in and delete it myself."
+     *
+     * <p>Retirement was a step each submission path had to remember, and this one never did.
+     * {@code createDropOffReview} is not a draft: it writes a real, live, public rating, once, for
+     * somebody who pressed submit without an account. It is also the likeliest path in production
+     * for exactly these profiles, because a placeholder only ever sits on a profile that was
+     * created by somebody searching, and a logged-out visitor who rates one takes this route.
+     *
+     * <p>So the manager kept a fabricated rating next to a real one until an admin removed it by
+     * hand. {@code createReview_fromProfilePage_removesThePlaceholder} above passed throughout:
+     * the four paths that remembered are not evidence about the three that did not.
+     *
+     * <p>Fixed in the database (V136) rather than by adding a fourth call, because the next
+     * submission path will be written by somebody who has not read this test.
+     */
+    @Test
+    void anAnonymousDropOffRetiresThePlaceholder() throws Exception {
+        long managerId = insertManagerWithSeed("DropCo", "Drop Rated", "NULL");
+        assertEquals(1L, countSeeds(managerId), "precondition: the ghost carries a placeholder");
+
+        await(service.createDropOffReview(managerId, reviewBodyFor("DropCo", "VP"), null));
+
+        assertEquals(0L, countSeeds(managerId),
+            "a rating submitted without an account is still a real rating, so the example goes");
+        assertEquals(1, countTotalReviews(managerId),
+            "and the real rating is the only thing left - the retirement must not take it too");
+    }
+
+    /**
+     * AN ADMIN PUBLISHING A CAPTURED DRAFT RETIRES IT AS WELL.
+     *
+     * <p>The second path that never called it. Somebody filled the rating form in, left before
+     * submitting, the autosave kept it, and an admin later found it complete and published it. The
+     * result is a real public rating on the manager, so the example has nothing left to
+     * demonstrate - but this path reached the insert through {@code publishAnonymously}, which
+     * runs on the admin's own transaction and composed no retirement after it.
+     *
+     * <p>Runs inside {@code withTransaction} for the same reason production does: the rating and
+     * the resolution of the draft it came from have to commit together.
+     */
+    @Test
+    void publishingACapturedDraftRetiresThePlaceholder() throws Exception {
+        long managerId = insertManagerWithSeed("PublishCo", "Publish Rated", "NULL");
+        assertEquals(1L, countSeeds(managerId), "precondition: the ghost carries a placeholder");
+
+        UUID draftToken = UUID.randomUUID();
+        await(pool.withTransaction(conn -> service.publishAnonymously(
+            conn, managerId, reviewBodyFor("PublishCo", "VP"), draftToken)));
+
+        assertEquals(0L, countSeeds(managerId),
+            "a published draft is a real public rating, so the example goes with it");
+        assertEquals(1, countTotalReviews(managerId),
+            "and nothing else was removed");
+    }
+
+    /**
+     * A HELD RATING RETIRES NOTHING UNTIL IT IS RELEASED.
+     *
+     * <p>The third gap, and the one that needed the trigger to have two arms. A role-aware
+     * submission inserts the rating {@code held} and settles it in the same transaction, and a
+     * rating held pending profile approval is released days later by
+     * {@code SubmissionEmploymentRelease} - both become visible through an UPDATE of
+     * {@code disposition}, never an insert. A retirement wired only to the insert would have left
+     * every one of those placeholders standing beside a published rating.
+     *
+     * <p>The first half matters as much as the second. While the rating is held nobody can see it,
+     * so the demonstration still has something to demonstrate, and removing the example then would
+     * leave the profile showing no rating at all.
+     *
+     * <p>Written against the table rather than through a service, because the claim is about the
+     * database: whatever writes the UPDATE, from either product, the placeholder goes.
+     */
+    @Test
+    void aHeldRatingRetiresThePlaceholderOnlyWhenItIsReleased() throws Exception {
+        long managerId = insertManagerWithSeed("HeldCo", "Held Rated", "NULL");
+        assertEquals(1L, countSeeds(managerId), "precondition: the ghost carries a placeholder");
+
+        UUID heldId = await(pool.preparedQuery(
+                "INSERT INTO reviews(manager_id, author, overall_rating, manager_company, " +
+                "manager_title, worked_from, weight, disposition, gate_eligible, live_since, " +
+                "created_at, updated_at) " +
+                "VALUES ($1,'HeldRater',3.0,$2,'VP',CURRENT_DATE - 10, FALSE, 'held', FALSE, NULL, " +
+                "now(), now()) RETURNING id")
+            .execute(Tuple.of(managerId, "HeldCo"))
+            .map(rs -> rs.iterator().next().getUUID("id")));
+
+        assertEquals(1L, countSeeds(managerId),
+            "a held rating is invisible, so the example still has something to show");
+
+        await(pool.preparedQuery(
+                "UPDATE reviews SET disposition = 'live', gate_eligible = TRUE, live_since = now() " +
+                " WHERE id = $1")
+            .execute(Tuple.of(heldId)).mapEmpty());
+
+        assertEquals(0L, countSeeds(managerId),
+            "releasing the rating makes it public, and that is when the example goes");
+    }
+
     /** A complete, valid review payload - the same shape ReviewIntegrationTest uses. */
     private static JsonObject reviewBodyFor(String company, String title) {
         JsonObject ratings = new JsonObject();

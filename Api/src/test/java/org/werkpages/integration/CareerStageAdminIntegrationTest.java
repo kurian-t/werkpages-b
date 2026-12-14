@@ -121,8 +121,22 @@ class CareerStageAdminIntegrationTest {
     @Test
     void aStageWithNoCareerHistoryRowCanBeRemoved() throws Exception {
         long managerId = insertManager("ROCKY MOUNTAIN TURF CLUB");
-        insertSeedReview(managerId, "Ro", "Co-Founder", 4.1);
+        /*
+          THE REAL RATING GOES IN FIRST, and the order is the whole reason this comment exists.
+
+          V136 retires a manager's placeholder the moment a genuine rating becomes publicly
+          visible, so inserting the seed first and the real rating second - which is how this
+          fixture read - leaves no seed to remove, and the endpoint reports 0 stages affected.
+          That is the migration working rather than this test breaking: a profile holding a real
+          rating can no longer hold a fabricated one.
+
+          Inserted the other way round the state still exists, because the trigger fires on the
+          genuine rating and not on the example. What this test is about is unchanged - an employer
+          invented by a placeholder, with no career_history row behind it - and the real rating
+          beside it is still the control proving the removal takes only the stage named.
+        */
         insertRealReview(managerId, "ROCKY MOUNTAIN TURF CLUB", "CEO", 1.1);
+        insertSeedReview(managerId, "Ro", "Co-Founder", 4.1);
 
         JsonObject result = await(admin.adminResolveCareerStage(ADMIN, managerId,
             new JsonObject().put("action", "delete").put("company", "Ro")
@@ -139,8 +153,11 @@ class CareerStageAdminIntegrationTest {
     @Test
     void theManagersCachedRatingIsRebuiltAfterRemoval() throws Exception {
         long managerId = insertManager("ROCKY MOUNTAIN TURF CLUB");
-        insertSeedReview(managerId, "Ro", "Co-Founder", 4.1);
+        // Real rating first, for the reason given on the test above. This one passed either way,
+        // which is worse than failing: with the seed already gone the removal does nothing and the
+        // assertions below still hold, so the rebuild they are about would never have been tested.
         insertRealReview(managerId, "ROCKY MOUNTAIN TURF CLUB", "CEO", 1.1);
+        insertSeedReview(managerId, "Ro", "Co-Founder", 4.1);
         await(pool.preparedQuery("UPDATE managers SET reviews_count = 2, overall_rating = 2.6 WHERE id = $1")
             .execute(Tuple.of(managerId)));
 
