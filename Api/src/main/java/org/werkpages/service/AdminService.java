@@ -3032,6 +3032,187 @@ public class AdminService {
             });
     }
 
+    // ── GET /api/admin/growth ─────────────────────────────────────────────────
+
+    /**
+     * What a time range means: how wide a bucket is, and how many of them.
+     *
+     * <p>The window is aligned to bucket boundaries rather than counted back in days, so exactly
+     * ONE bucket is ever incomplete: the last. A window of "the previous 90 days" bucketed by week
+     * starts mid-week, and the first point would then be a part-week that looks like a collapse in
+     * contributions at the left edge of the chart, every single time somebody opens the panel.
+     * Only the current bucket is partial now, and it is flagged so the chart can say so.
+     *
+     * <p>Thirteen rather than twelve for the week and month views, because the last one is today's
+     * part-period: twelve complete buckets plus the one in progress.
+     */
+    public enum GrowthRange {
+        WEEK   ("week",    "day",    7),
+        MONTH  ("month",   "day",   30),
+        QUARTER("quarter", "week",  13),
+        YEAR   ("year",    "month", 13);
+
+        public final String key;
+        public final String unit;
+        public final int buckets;
+
+        GrowthRange(String key, String unit, int buckets) {
+            this.key = key; this.unit = unit; this.buckets = buckets;
+        }
+
+        /** The named range, or null for anything else - the caller answers 400 rather than guessing. */
+        public static GrowthRange of(String raw) {
+            if (raw == null || raw.isBlank()) return MONTH;
+            for (GrowthRange r : values()) if (r.key.equalsIgnoreCase(raw.trim())) return r;
+            return null;
+        }
+    }
+
+    /**
+     * One line on the growth chart: where it comes from and what counts.
+     *
+     * @param json  the field name in the response
+     * @param from  the FROM clause, aliases included
+     * @param alias the alias carrying {@code created_at}
+     * @param where what counts toward this figure
+     */
+    private record GrowthSeries(String json, String from, String alias, String where) {}
+
+    /**
+     * THE SAME POPULATIONS THE TILES ABOVE THE CHART ALREADY COUNT.
+     *
+     * <p>{@link ManagerSql#contributed} and {@link ReviewSql#genuine}, not hand-written copies of
+     * them. A growth chart that counted a different set of rows from "Added by People" and
+     * "Opinions Shared" would be the second admin surface in this product to disagree with the
+     * first, which is the exact failure those two helpers were extracted to end.
+     *
+     * <p>So: imported profiles are excluded, because an import counts toward the scraped counter
+     * and nowhere else; platform examples are excluded, because they are demonstrations and
+     * contribute to no genuine figure; held, withdrawn and deleted rows are excluded. Workplace
+     * ratings are live rows, counted exactly as {@code getStats} counts them.
+     */
+    private static final List<GrowthSeries> GROWTH_SERIES = List.of(
+        new GrowthSeries("managers",
+            "managers m", "m", ManagerSql.contributed("m")),
+        new GrowthSeries("managerReviews",
+            "reviews r JOIN managers m ON r.manager_id = m.id", "r",
+            ReviewSql.genuine("r") + " AND " + ManagerSql.contributed("m")),
+        new GrowthSeries("companyReviews",
+            "company_reviews cr", "cr", "cr.deleted_at IS NULL"));
+
+    /** The three averaging windows, each paired with the equally long one before it. */
+    private static final int[] GROWTH_WINDOWS = { 7, 30, 90 };
+    private static final String[] GROWTH_WINDOW_KEYS = { "week", "month", "quarter" };
+
+    /**
+     * Managers added, ratings written and workplace ratings written, over time, for the admin
+     * panel's growth chart. Admin only.
+     *
+     * <p><b>Zero-filled.</b> The bucket list is generated in SQL and LEFT JOINed to the counts, so
+     * a day nobody contributed is a point at zero rather than a missing point. A line chart drawn
+     * from gaps joins across them and reads as steady activity through a quiet week.
+     *
+     * <p><b>Counts, not cumulative totals.</b> Each point is what arrived in that bucket. A
+     * running total only ever goes up and cannot show a slowdown, which is the whole question.
+     *
+     * <p><b>Averages are per day and come with the window before them</b>, so "growing, shrinking
+     * or holding" is answered by comparison rather than by eyeballing a slope. They do not depend
+     * on the selected range: switching the chart between week and year must not move the figures
+     * underneath it.
+     *
+     * <p>No index was added for this. Every query is a windowed scan of three small tables, run
+     * when an admin opens one tab, and section 28 says not to optimise ahead of a measurement.
+     */
+    public Future<JsonObject> getGrowthStats(String auth0Id, GrowthRange range) {
+        if (db == null) return Future.failedFuture(ServiceException.forbidden("DB not configured"));
+        return requireAdmin(auth0Id).compose(adminId -> {
+            /*
+              Every fragment below is a compile-time constant or comes from the enum above, which
+              is resolved from a closed list before this method is called. Nothing a caller sends
+              reaches the SQL text.
+            */
+            StringBuilder sql = new StringBuilder(
+                "WITH b AS (SELECT generate_series("
+              + "date_trunc('" + range.unit + "', now()) - interval '" + (range.buckets - 1) + " " + range.unit + "', "
+              + "date_trunc('" + range.unit + "', now()), "
+              + "interval '1 " + range.unit + "') AS bucket)");
+            for (int i = 0; i < GROWTH_SERIES.size(); i++) {
+                GrowthSeries s = GROWTH_SERIES.get(i);
+                sql.append(", s").append(i).append(" AS (SELECT date_trunc('").append(range.unit)
+                   .append("', ").append(s.alias()).append(".created_at) AS bucket, COUNT(*) AS n FROM ")
+                   .append(s.from()).append(" WHERE ").append(s.where())
+                   .append(" AND ").append(s.alias()).append(".created_at >= (SELECT MIN(bucket) FROM b)")
+                   .append(" GROUP BY 1)");
+            }
+            sql.append(" SELECT b.bucket");
+            for (int i = 0; i < GROWTH_SERIES.size(); i++)
+                sql.append(", COALESCE(s").append(i).append(".n, 0) AS n").append(i);
+            sql.append(" FROM b");
+            for (int i = 0; i < GROWTH_SERIES.size(); i++)
+                sql.append(" LEFT JOIN s").append(i).append(" ON s").append(i).append(".bucket = b.bucket");
+            sql.append(" ORDER BY b.bucket");
+
+            List<Future<RowSet<Row>>> queries = new ArrayList<>();
+            queries.add(db.preparedQuery(sql.toString()).execute());
+            for (GrowthSeries s : GROWTH_SERIES) queries.add(db.preparedQuery(growthWindowsSql(s)).execute());
+
+            return Future.all(new ArrayList<>(queries)).map(cf -> {
+                JsonArray points = new JsonArray();
+                RowSet<Row> bucketRows = cf.resultAt(0);
+                int total = bucketRows.size(), seen = 0;
+                for (Row row : bucketRows) {
+                    seen++;
+                    JsonObject point = new JsonObject()
+                        .put("bucket", row.getOffsetDateTime("bucket").toLocalDate().toString())
+                        // The current bucket is still filling. Flagged, not hidden: an admin
+                        // checking today's numbers needs to see them, and needs to know they are
+                        // not a finished period that has fallen off a cliff.
+                        .put("partial", seen == total);
+                    for (int i = 0; i < GROWTH_SERIES.size(); i++)
+                        point.put(GROWTH_SERIES.get(i).json(), row.getLong("n" + i));
+                    points.add(point);
+                }
+
+                JsonObject averages = new JsonObject();
+                for (int w = 0; w < GROWTH_WINDOWS.length; w++) {
+                    JsonObject window = new JsonObject().put("days", GROWTH_WINDOWS[w]);
+                    for (int i = 0; i < GROWTH_SERIES.size(); i++) {
+                        Row row = ((RowSet<Row>) cf.resultAt(i + 1)).iterator().next();
+                        window.put(GROWTH_SERIES.get(i).json(), new JsonObject()
+                            .put("current",  row.getLong("c" + GROWTH_WINDOWS[w]))
+                            .put("previous", row.getLong("p" + GROWTH_WINDOWS[w])));
+                    }
+                    averages.put(GROWTH_WINDOW_KEYS[w], window);
+                }
+
+                return new JsonObject()
+                    .put("range",    range.key)
+                    .put("bucket",   range.unit)
+                    .put("points",   points)
+                    .put("averages", averages);
+            });
+        });
+    }
+
+    /** One row of six counts for a series: each window, and the equally long window before it. */
+    private static String growthWindowsSql(GrowthSeries s) {
+        String a = s.alias();
+        StringBuilder sql = new StringBuilder("SELECT ");
+        for (int i = 0; i < GROWTH_WINDOWS.length; i++) {
+            int n = GROWTH_WINDOWS[i];
+            if (i > 0) sql.append(", ");
+            sql.append("COUNT(*) FILTER (WHERE ").append(a).append(".created_at >= now() - interval '")
+               .append(n).append(" days') AS c").append(n)
+               .append(", COUNT(*) FILTER (WHERE ").append(a).append(".created_at >= now() - interval '")
+               .append(n * 2).append(" days' AND ").append(a).append(".created_at < now() - interval '")
+               .append(n).append(" days') AS p").append(n);
+        }
+        sql.append(" FROM ").append(s.from()).append(" WHERE ").append(s.where())
+           .append(" AND ").append(a).append(".created_at >= now() - interval '")
+           .append(GROWTH_WINDOWS[GROWTH_WINDOWS.length - 1] * 2).append(" days'");
+        return sql.toString();
+    }
+
     /**
      * The ratings held by each of several managers, in the queue's own shape.
      *

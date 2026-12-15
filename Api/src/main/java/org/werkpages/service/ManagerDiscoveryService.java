@@ -2681,8 +2681,62 @@ public class ManagerDiscoveryService {
             }));
     }
 
+    /** Without a category: no reason was chosen, and nothing in the audit trail claims one was. */
     public Future<JsonObject> adminDismiss(long candidateId, int revision, UUID adminUserId,
                                            String note) {
+        return adminDismiss(candidateId, revision, adminUserId, note, null);
+    }
+
+    /**
+     * The vocabulary a moderator picks from when rejecting a candidate.
+     *
+     * <p>The same four keys as {@code AdminService.MANAGER_REJECT_CATEGORIES} and
+     * {@code REVIEW_DELETE_REASONS}, so one moderation screen cannot develop its own idea of why
+     * something was taken down. Shared with the browser as MODERATION_REASON_KEYS.
+     */
+    public static final java.util.Set<String> REJECT_CATEGORIES =
+        java.util.Set.of("junk", "duplicate", "correction", "other");
+
+    /**
+     * An admin rejects a candidate: it was nothing, or it is not something to publish.
+     *
+     * <p><b>Why no confidence debit, and why that is not an oversight.</b> Everywhere else a
+     * moderator rejects a contribution, {@code junk} costs its author twenty points. Here there is
+     * nobody to charge, for two separate reasons, and both are deliberate decisions taken
+     * elsewhere in this product:
+     *
+     * <ul>
+     *   <li>{@code manager_search_requests} stores NO searcher identity. V94 says so in the
+     *       migration itself: without one, a notification cannot fire even in principle, which is
+     *       the same reasoning that governs anonymous captures. A candidate is built from those
+     *       rows and from nothing else, so there is no account attached to it to find.</li>
+     *   <li>Even with an identity, {@code AdminService.rejectPendingManager} already refuses to
+     *       charge for a search: "a ghost manager created by somebody's search on /find is not a
+     *       submission: they typed a name into a search box. It is silent, no notification, so a
+     *       score they cannot see, appeal, or even know exists must never move on it." A candidate
+     *       is further from a submission than that ghost is, not closer.</li>
+     * </ul>
+     *
+     * <p>So the category is RECORDED and acts on nothing. That is worth doing on its own: the
+     * decision trail now says whether a rejection was junk, a duplicate or a correction, which is
+     * the evidence anybody would need before deciding to attach identity and start charging for
+     * it. Writing a penalty here first would be charging accounts for an act we have decided twice
+     * over not to charge them for.
+     *
+     * @param category one of {@link #REJECT_CATEGORIES}, or null when a caller predates it
+     */
+    public Future<JsonObject> adminDismiss(long candidateId, int revision, UUID adminUserId,
+                                           String note, String category) {
+        String cleaned = category == null ? "" : category.trim().toLowerCase();
+        /*
+          Absent is allowed, wrong is not. The browser always sends one, so absent means a caller
+          from before this parameter existed; a value that is not in the list is a bug or somebody
+          probing, and accepting it quietly would put a word nobody chose into the audit trail.
+        */
+        if (!cleaned.isEmpty() && !REJECT_CATEGORIES.contains(cleaned)) {
+            return Future.failedFuture(ServiceException.badRequest(
+                "Unrecognised rejection category: junk, duplicate, correction or other"));
+        }
         return openCandidateOrRefuse(candidateId).compose(unused ->
                pool.withTransaction(conn -> candidates.markDismissed(conn, candidateId, revision)
             .compose(dismissed -> {
@@ -2690,10 +2744,20 @@ public class ManagerDiscoveryService {
                     return Future.failedFuture(ServiceException.conflict(
                         "That candidate has changed since you loaded it, or is already closed."));
                 }
+                /*
+                  The category leads the recorded reason, because that is the part a later reader
+                  can count. The note is whatever the admin typed and may be absent.
+                */
+                String trimmedNote = note == null || note.isBlank() ? null : note.trim();
+                String recorded;
+                if (!cleaned.isEmpty() && trimmedNote != null) recorded = "rejected as " + cleaned + ": " + trimmedNote;
+                else if (!cleaned.isEmpty())                   recorded = "rejected as " + cleaned;
+                else if (trimmedNote != null)                  recorded = trimmedNote;
+                else                                           recorded = "rejected by an admin";
+
                 return decisions.recordAdmin(conn, candidateId, revision,
                         CandidateDecisionRepository.ACTION_DISMISS, adminUserId,
-                        PublicationPolicy.active().version(),
-                        note == null || note.isBlank() ? "dismissed by an admin" : note, null)
+                        PublicationPolicy.active().version(), recorded, null)
                     .map(done -> candidateSummary(dismissed));
             })));
     }

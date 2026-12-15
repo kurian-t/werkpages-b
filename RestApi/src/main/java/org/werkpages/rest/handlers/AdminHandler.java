@@ -956,6 +956,21 @@ public class AdminHandler {
             .onFailure(err -> ManagersHandler.handleError(ctx, err));
     }
 
+    // ── GET /api/admin/growth ────────────────────────────────────────────────
+
+    /**
+     * The growth chart's data. The range is validated against a closed list here, so an unknown
+     * one is a 400 rather than a silent fall back to some default an admin did not ask for and
+     * would have no way to notice.
+     */
+    public void handleGetGrowthStats(RoutingContext ctx) {
+        AdminService.GrowthRange range = AdminService.GrowthRange.of(ctx.request().getParam("range"));
+        if (range == null) { bad(ctx, "Unknown range: use week, month, quarter or year"); return; }
+        service.getGrowthStats(ctx.get("auth0Id"), range)
+            .onSuccess(json -> ok(ctx, json))
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     // ── the manager-discovery admin surface ──────────────────────────────────
@@ -1142,7 +1157,8 @@ public class AdminHandler {
         discoveryAction(ctx, (id, adminId, body) -> {
             Integer revision = body == null ? null : body.getInteger("revision");
             if (revision == null) return null;
-            return discovery.adminDismiss(id, revision, adminId, body.getString("note"));
+            return discovery.adminDismiss(id, revision, adminId,
+                                          body.getString("note"), body.getString("category"));
         }, "A revision is required, so that two admins cannot both act on the same row");
     }
 

@@ -1052,6 +1052,97 @@ class ManagerDiscoveryIntegrationTest {
         assertEquals("keystrokes", decision.getString("reason"));
     }
 
+    /*
+      THE REASON AN ADMIN PICKS HAS TO BE THE REASON THAT IS RECORDED.
+
+      Reported: "why is this a dismiss here instead of a reject with the dialogue allowing me to
+      select a reason". The control said "Dismiss" and collected a free-text note through a browser
+      prompt() box, so the decision trail could not answer the one question anybody would ask of it
+      later - how much of this queue was junk, and how much was a duplicate of somebody already on
+      the site.
+
+      NOTHING IS DEBITED, deliberately, and the next test pins that down.
+    */
+    @Test
+    @DisplayName("a rejection records the category the admin chose")
+    void aRejectionRecordsItsCategory() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Alan Smith", "Acme Corp", "Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        await(discovery.adminDismiss(id, revisionOf(id), admin, null, "junk"));
+
+        JsonObject decision = latestDecision(id);
+        assertEquals("dismiss", decision.getString("action"));
+        assertEquals("rejected as junk", decision.getString("reason"),
+            "the category leads the recorded reason, because that is the part a later reader counts");
+    }
+
+    @Test
+    @DisplayName("a note keeps its place behind the category")
+    void aRejectionKeepsTheNoteBehindTheCategory() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Alan Smith", "Acme Corp", "Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        await(discovery.adminDismiss(id, revisionOf(id), admin, "two searches, one typo", "duplicate"));
+
+        assertEquals("rejected as duplicate: two searches, one typo", latestDecision(id).getString("reason"));
+    }
+
+    /**
+     * A category that is not one of the four is a bug or somebody probing, and it must not reach
+     * the audit trail. Absent is a different thing and stays allowed: it means a caller from
+     * before the browser sent one.
+     */
+    @Test
+    @DisplayName("an unrecognised category is refused, and an absent one is not")
+    void anUnrecognisedCategoryIsRefused() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Alan Smith", "Acme Corp", "Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        Exception refused = assertThrows(Exception.class,
+            () -> await(discovery.adminDismiss(id, revisionOf(id), admin, null, "junkk")));
+        assertTrue(String.valueOf(refused.getMessage()).contains("Unrecognised rejection category"),
+            String.valueOf(refused.getMessage()));
+        assertEquals("needs_admin_review", stateOf(id), "a refused category decides nothing");
+
+        await(discovery.adminDismiss(id, revisionOf(id), admin, "no category sent", null));
+        assertEquals("no category sent", latestDecision(id).getString("reason"));
+    }
+
+    /**
+     * REJECTING A CANDIDATE COSTS ITS SEARCHERS NOTHING, AND THAT IS A DECISION.
+     *
+     * <p>Everywhere else a moderator takes a contribution down, {@code junk} debits its author
+     * twenty confidence points. Here it debits nobody, for two reasons that were each settled
+     * elsewhere: {@code manager_search_requests} stores no searcher identity at all (V94, and the
+     * migration says why), and {@code AdminService.rejectPendingManager} already refuses to charge
+     * anybody for a name they typed into a search box, because a score nobody can see or appeal
+     * must not move on an act we would never notify them about.
+     *
+     * <p>So this asserts an ABSENCE, which is worth a test precisely because an absence is what
+     * somebody later "fixes" without reading either of those decisions.
+     */
+    @Test
+    @DisplayName("rejecting a candidate as junk debits nobody's confidence")
+    void rejectingACandidateDebitsNobody() throws Exception {
+        UUID admin = seedUser();
+        long id = seedCandidate("Alan Smith", "Acme Corp", "Manager",
+                                DiscoveryTypes.CandidateState.NEEDS_ADMIN_REVIEW);
+
+        long eventsBefore = await(pool.query("SELECT COUNT(*) FROM user_confidence_events").execute()
+            .map(rs -> rs.iterator().next().getLong(0)));
+
+        await(discovery.adminDismiss(id, revisionOf(id), admin, null, "junk"));
+
+        long eventsAfter = await(pool.query("SELECT COUNT(*) FROM user_confidence_events").execute()
+            .map(rs -> rs.iterator().next().getLong(0)));
+        assertEquals(eventsBefore, eventsAfter,
+            "a candidate is built only out of searches, and a search must never cost anybody anything");
+    }
+
     /**
      * THE REVISION GUARD, which is what stops two admins on one screen both acting.
      *

@@ -6564,7 +6564,7 @@ paths:
   /api/admin/discovery/candidates/{id}/dismiss:
     post:
       operationId: adminDiscoveryDismissCandidate
-      summary: Dismiss a candidate (admin only). It was nothing, or it is not something to publish.
+      summary: Reject a candidate (admin only). It was nothing, or it is not something to publish.
       tags: [Admin]
       security: [{ bearerAuth: [] }]
       parameters:
@@ -6582,6 +6582,14 @@ paths:
               properties:
                 revision: { type: integer }
                 note: { type: string, maxLength: 500, nullable: true }
+                # Recorded in the decision trail, and acts on nothing. There is no account
+                # attached to a candidate to charge: manager_search_requests stores no searcher
+                # identity (V94), and rejectPendingManager already refuses to debit anybody for a
+                # search. See ManagerDiscoveryService.adminDismiss.
+                category:
+                  type: string
+                  enum: [junk, duplicate, correction, other]
+                  nullable: true
       responses:
         '200':
           description: The dismissed candidate
@@ -7011,6 +7019,61 @@ paths:
                           type: string
                         count:
                           type: integer
+        '403':
+          description: Forbidden
+
+  # ── Growth over time (admin only) ─────────────────────────────────────────
+  #
+  # Admin only, enforced in AdminService.getGrowthStats, which resolves the
+  # caller through requireAdmin before it reads a row. Nothing here is public:
+  # the counts it returns say how fast the product is being contributed to,
+  # which is a business figure and not a visitor's business.
+  /api/admin/growth:
+    get:
+      operationId: getAdminGrowthStats
+      summary: Managers and ratings added over time, with per-day averages (admin only)
+      tags:
+        - Admin
+      parameters:
+        - in: query
+          name: range
+          description: week, month, quarter or year. Defaults to month.
+          schema:
+            type: string
+            enum: [week, month, quarter, year]
+      responses:
+        '200':
+          description: One point per bucket, plus averages for three windows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  range:
+                    type: string
+                  bucket:
+                    type: string
+                  points:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        bucket:
+                          type: string
+                        partial:
+                          type: boolean
+                        managers:
+                          type: integer
+                        managerReviews:
+                          type: integer
+                        companyReviews:
+                          type: integer
+                  averages:
+                    type: object
+        '400':
+          description: Unknown range
+        '401':
+          description: Unauthorized
         '403':
           description: Forbidden
 

@@ -556,6 +556,202 @@ class AdminServiceCoverageIntegrationTest {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
+    // getGrowthStats: the growth chart on the admin panel
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /*
+      WHY THESE ASSERTIONS AND NOT A SMOKE TEST.
+
+      The chart's only job is to say whether contributions are rising or falling, and there are
+      exactly two ways to make it lie without anybody noticing.
+
+      One: count a different set of rows from the tiles at the top of the same page. Imports are
+      two thirds of the profiles on this site and platform examples are demonstrations, so a chart
+      that included either would draw a product several times busier than it is, on the same screen
+      as the counters that say otherwise.
+
+      Two: return a bucket list with gaps. A line chart joins across a missing point, so a week
+      nobody contributed would be drawn as a straight line through it and read as steady activity.
+      The buckets are generated in SQL and LEFT JOINed for exactly this reason, and that is only
+      provable on an empty database.
+    */
+
+    @Test
+    void getGrowthStats_refusesEverybodyWhoIsNotAnAdmin() throws Exception {
+        String memberAuth = insertUser("auth0|growth-member", "GrowthMember", "user");
+
+        ServiceException ex = assertServiceException(
+            service.getGrowthStats(memberAuth, AdminService.GrowthRange.WEEK));
+
+        assertEquals(403, ex.getStatusCode(),
+            "how fast the product is being contributed to is a business figure, not a visitor's");
+    }
+
+    @Test
+    void getGrowthStats_refusesAnAnonymousCaller() throws Exception {
+        ServiceException ex = assertServiceException(
+            service.getGrowthStats(null, AdminService.GrowthRange.WEEK));
+
+        assertEquals(401, ex.getStatusCode());
+    }
+
+    @Test
+    void getGrowthStats_returnsEveryBucketIncludingTheEmptyOnes() throws Exception {
+        String adminAuth = insertUser("auth0|growth-admin1", "GrowthAdmin1", "admin");
+
+        JsonObject out = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.WEEK));
+        JsonArray points = out.getJsonArray("points");
+
+        assertEquals("week", out.getString("range"));
+        assertEquals("day", out.getString("bucket"));
+        assertEquals(7, points.size(),
+            "seven day buckets, whether or not anybody contributed on any of them");
+        for (int i = 0; i < points.size(); i++) {
+            JsonObject point = points.getJsonObject(i);
+            assertEquals(0L, point.getLong("managers"),       "an empty day is a zero, never a missing point");
+            assertEquals(0L, point.getLong("managerReviews"), "an empty day is a zero, never a missing point");
+            assertEquals(0L, point.getLong("companyReviews"), "an empty day is a zero, never a missing point");
+            assertEquals(i == points.size() - 1, point.getBoolean("partial"),
+                "only the current bucket is still filling; every earlier one is a finished period");
+        }
+    }
+
+    @Test
+    void getGrowthStats_everyRangeIsAlignedSoOnlyTheLastBucketIsPartial() throws Exception {
+        String adminAuth = insertUser("auth0|growth-admin2", "GrowthAdmin2", "admin");
+
+        for (AdminService.GrowthRange range : AdminService.GrowthRange.values()) {
+            JsonArray points = await(service.getGrowthStats(adminAuth, range)).getJsonArray("points");
+            assertEquals(range.buckets, points.size(), range.key + " returns the bucket count it declares");
+            assertFalse(points.getJsonObject(0).getBoolean("partial"),
+                range.key + " must start on a bucket boundary: a part-period at the left edge reads as a "
+                          + "collapse in contributions every time somebody opens the panel");
+            assertTrue(points.getJsonObject(points.size() - 1).getBoolean("partial"),
+                range.key + " ends on the period in progress");
+        }
+    }
+
+    @Test
+    void getGrowthStats_countsTheSamePopulationsTheAdminTilesCount() throws Exception {
+        String adminAuth = insertUser("auth0|growth-admin3", "GrowthAdmin3", "admin");
+
+        // Counts: a profile a person added, and a genuine live rating on it.
+        long organic = insertLiveManager("Organic Growth", "GrowthCo", "Canada", null);
+        insertRating(organic, "GrowthCo", 4.0);
+
+        // Does not count: an import, and a platform seed. Both are live and publicly visible.
+        long imported = insertLiveManager("Imported Growth", "GrowthCo", "Canada", "scraper_growth");
+        insertRating(imported, "GrowthCo", 5.0);
+        insertLiveManager("Seeded Growth", "GrowthCo", "Canada", "seed_growth");
+
+        // Does not count: a demonstration tile, a held rating, a withdrawn one.
+        await(pool.preparedQuery("""
+                INSERT INTO reviews(manager_id,user_id,author,overall_rating,manager_company,manager_title,
+                                    weight,origin)
+                VALUES ($1,NULL,'Example',5.0,'GrowthCo','Manager',TRUE,'platform_example')
+                """).execute(Tuple.of(organic)));
+        await(pool.preparedQuery("""
+                INSERT INTO reviews(manager_id,user_id,author,overall_rating,manager_company,manager_title,
+                                    weight,origin,disposition,gate_eligible,live_since)
+                VALUES ($1,NULL,'Held',2.0,'GrowthCo','Manager',FALSE,'contributor','held',FALSE,NULL)
+                """).execute(Tuple.of(organic)));
+        await(pool.preparedQuery("""
+                INSERT INTO reviews(manager_id,user_id,author,overall_rating,manager_company,manager_title,
+                                    weight,origin,deleted_at)
+                VALUES ($1,NULL,'Withdrawn',1.0,'GrowthCo','Manager',FALSE,'contributor',now())
+                """).execute(Tuple.of(organic)));
+
+        // One live workplace rating, and one the author withdrew.
+        long companyId = insertGrowthCompany("Growth Workplace Co");
+        insertGrowthWorkplaceRating(companyId, false);
+        insertGrowthWorkplaceRating(companyId, true);
+
+        JsonArray points = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.WEEK))
+            .getJsonArray("points");
+        JsonObject today = points.getJsonObject(points.size() - 1);
+
+        assertEquals(1L, today.getLong("managers"),
+            "ManagerSql.contributed, so the import and the seed contribute nothing to the line");
+        assertEquals(1L, today.getLong("managerReviews"),
+            "ReviewSql.genuine on a contributed profile: not the example, the held one, the withdrawn "
+          + "one, nor the genuine rating sitting on an imported profile");
+        assertEquals(1L, today.getLong("companyReviews"),
+            "live workplace ratings only, exactly as the Company Reviews tile counts them");
+    }
+
+    @Test
+    void getGrowthStats_averagesCompareAgainstTheWindowBefore() throws Exception {
+        String adminAuth = insertUser("auth0|growth-admin4", "GrowthAdmin4", "admin");
+
+        /*
+          Two in the last seven days and one in the seven before that. The point of the pairing is
+          that a rate alone answers nothing: three a day is growth or collapse entirely according
+          to what the previous period did.
+        */
+        backdateManager(insertLiveManager("Recent One", "GrowthCo", "Canada", null), 2);
+        backdateManager(insertLiveManager("Recent Two", "GrowthCo", "Canada", null), 5);
+        backdateManager(insertLiveManager("Older One",  "GrowthCo", "Canada", null), 10);
+        // Well outside both windows, so it proves the previous window has a floor as well as a ceiling.
+        backdateManager(insertLiveManager("Ancient One", "GrowthCo", "Canada", null), 40);
+
+        JsonObject week = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.WEEK))
+            .getJsonObject("averages").getJsonObject("week");
+
+        assertEquals(7, week.getInteger("days"));
+        assertEquals(2L, week.getJsonObject("managers").getLong("current"));
+        assertEquals(1L, week.getJsonObject("managers").getLong("previous"),
+            "the previous window is the seven days BEFORE the current one, not everything older");
+
+        JsonObject month = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.WEEK))
+            .getJsonObject("averages").getJsonObject("month");
+        assertEquals(3L, month.getJsonObject("managers").getLong("current"),
+            "thirty days takes in all three of the recent ones");
+    }
+
+    @Test
+    void getGrowthStats_averagesDoNotMoveWhenTheChartRangeDoes() throws Exception {
+        String adminAuth = insertUser("auth0|growth-admin5", "GrowthAdmin5", "admin");
+        backdateManager(insertLiveManager("Steady One", "GrowthCo", "Canada", null), 3);
+
+        JsonObject fromWeekView = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.WEEK))
+            .getJsonObject("averages");
+        JsonObject fromYearView = await(service.getGrowthStats(adminAuth, AdminService.GrowthRange.YEAR))
+            .getJsonObject("averages");
+
+        assertEquals(fromWeekView, fromYearView,
+            "the three windows are fixed. Switching the chart between a week and a year must not "
+          + "move the figures underneath it, or they read as a property of the view");
+    }
+
+    /** Pushes a manager's creation back, so a window boundary can be tested without waiting a week. */
+    private void backdateManager(long managerId, int daysAgo) throws Exception {
+        await(pool.preparedQuery("UPDATE managers SET created_at = now() - make_interval(days => $2) WHERE id = $1")
+            .execute(Tuple.of(managerId, daysAgo)).mapEmpty());
+    }
+
+    private long insertGrowthCompany(String name) throws Exception {
+        return await(pool.preparedQuery("""
+                INSERT INTO companies (name, slug, status, created_at, updated_at)
+                VALUES ($1, $2, 'ghost', now(), now()) RETURNING id
+                """)
+            .execute(Tuple.of(name, name.toLowerCase().replace(' ', '-')))
+            .map(rs -> rs.iterator().next().getLong("id")));
+    }
+
+    /** One workplace rating, live or withdrawn. */
+    private void insertGrowthWorkplaceRating(long companyId, boolean withdrawn) throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO company_reviews (company_id, author, overall_rating,
+                    work_life_balance, compensation_benefits, career_growth, job_security,
+                    workload_sustainability, senior_leadership, company_communication,
+                    flexibility, inclusion_belonging, tools_resources, worked_from, deleted_at)
+                VALUES ($1,$2,4.0,4,4,4,4,4,4,4,4,4,4,'2024-01-01'::date,$3)
+                """)
+            .execute(Tuple.of(companyId, withdrawn ? "WithdrawnOtter11" : "KeenOtter42",
+                              withdrawn ? java.time.OffsetDateTime.now() : null)));
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
     // Helpers
     // ══════════════════════════════════════════════════════════════════════════
 

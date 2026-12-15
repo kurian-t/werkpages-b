@@ -809,6 +809,7 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminDeleteCareerEntry",   adminHandler::handleDeleteCareerEntry);
                         routerFactory.addHandlerByOperationId("adminResolveCareerStage",  adminHandler::handleResolveCareerStage);
                         routerFactory.addHandlerByOperationId("getAdminCountryStats",     adminHandler::handleGetCountryStats);
+                        routerFactory.addHandlerByOperationId("getAdminGrowthStats",      adminHandler::handleGetGrowthStats);
                         // The optional recovery tool. Normal accuracy needs neither of these.
                         routerFactory.addHandlerByOperationId("maintainCompanyStats", adminHandler::handleCompanyStatsMaintain);
                         routerFactory.addHandlerByOperationId("rebuildCompanyStats",  adminHandler::handleCompanyStatsRebuild);
