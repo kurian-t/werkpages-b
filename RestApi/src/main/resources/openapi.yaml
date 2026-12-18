@@ -5931,6 +5931,523 @@ paths:
                         ordering so the most common form is first; not shown in the UI.
                       type: integer
 
+  /api/admin/roles/nearest:
+    post:
+      operationId: nearestRoleTitles
+      summary: For each title given, the nearest title this product already knows (admin only)
+      description: >-
+        Asked once by the approval queue for every title on the page, so that an admin about to
+        publish an unrecognised spelling is shown the spelling this product already uses.
+        Approving a submission puts its title into the used tier that /api/roles/suggest ranks
+        first, which is where one person's typing becomes everybody's vocabulary. An entry comes
+        back only where the title is not already known and something is near it, so the usual
+        answer is an empty object. A POST because a page of titles does not belong in a query
+        string; it reads and writes nothing. Nothing here applies a suggestion: the score cannot
+        make one right, and an admin decides.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - titles
+              properties:
+                titles:
+                  description: The stored titles on the page, duplicates allowed.
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Suggestions keyed by the stored title exactly as it was sent
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+                  properties:
+                    title:
+                      description: The nearest spelling the product already holds.
+                      type: string
+                    usageCount:
+                      description: >-
+                        How many profiles and interview records use the suggested spelling. Zero
+                        means a curated entry nobody has picked yet.
+                      type: integer
+                    curated:
+                      description: True where the suggestion comes from the curated catalogue.
+                      type: boolean
+                    score:
+                      description: Trigram similarity, 0 to 1. How near, not how right.
+                      type: number
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+
+  # ── Job title aliases ───────────────────────────────────────────────────────
+  # An unrecognised spelling is either a variant of a title the catalogue already holds, or a
+  # title the catalogue was missing. No rule can tell those apart, so the model proposes and an
+  # ADMIN DECIDES. A proposal houses nothing; only a recorded decision changes behaviour, and the
+  # rewrite of rows already stored is a separate, previewed step.
+  #
+  # The key is a normalized title and contains spaces, so it travels in the body or the query
+  # string rather than the path.
+
+  /api/admin/job-titles/aliases:
+    get:
+      operationId: listJobTitleAliases
+      summary: Job title aliases and the recommendations awaiting a decision (admin only)
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: state
+          required: false
+          description: >-
+            proposed, approved, rejected, retired or promoted. Omitted, every state is returned.
+          schema:
+            type: string
+            enum: [proposed, approved, rejected, retired, promoted]
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - in: query
+          name: offset
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Aliases, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                  aliases:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/JobTitleAlias'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+
+  /api/admin/job-titles/aliases/resolve:
+    post:
+      operationId: resolveJobTitleAliases
+      summary: Ask about the job titles this product cannot resolve (admin only)
+      description: >-
+        One question per DISTINCT title, commonest first, never one per profile: four hundred
+        managers sharing one misspelling are one question. Every call goes through the metered
+        path, so the AI processing switch and the daily cap both apply and two operators pressing
+        this at once pay once. Titles already in the catalogue, titles with an alias row in any
+        state, and titles containing an acronym with more than one catalogue reading are all
+        skipped. Nothing this returns changes a stored title.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                limit:
+                  description: How many distinct titles to ask about. Capped at 50.
+                  type: integer
+      responses:
+        '200':
+          description: What happened to each title
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobTitleAliasPass'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+
+  /api/admin/job-titles/aliases/refresh:
+    post:
+      operationId: refreshJobTitleAliases
+      summary: Ask again about proposals an older prompt produced (admin only)
+      description: >-
+        Caching must not mean a title can never be reconsidered. Only undecided proposals from an
+        earlier prompt version are revisited; a decision is a person's and no automated pass ever
+        touches it, which the database enforces rather than the application remembering to.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                limit:
+                  type: integer
+      responses:
+        '200':
+          description: What happened to each title
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobTitleAliasPass'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+
+  /api/admin/job-titles/aliases/preview:
+    get:
+      operationId: previewJobTitleAlias
+      summary: What applying this alias would change, and the fingerprint to quote back (admin only)
+      description: >-
+        A count alone cannot tell that one row left the affected set while another joined it, so
+        this returns a digest over every affected row's identity AND its current title. The apply
+        call must quote that digest back and is refused if the set has moved since, because an
+        admin approved a set of rows and it would no longer be that set.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: key
+          required: true
+          description: The normalized title, as returned by the alias list.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The affected rows, a sample of them, and the classification that would move
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  target:
+                    description: The title the rows would be rewritten to.
+                    type: string
+                  affectedRows:
+                    type: integer
+                  managers:
+                    type: integer
+                  interviews:
+                    type: integer
+                  fingerprint:
+                    description: Quote this back to apply. A stale one is refused.
+                    type: string
+                  sample:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        name:
+                          type: string
+                        company:
+                          type: string
+                        title:
+                          type: string
+                        status:
+                          type: string
+                  classification:
+                    description: >-
+                      A hand-made family and seniority on the old key moves to the new one only
+                      where the new key has none of its own. Shown because a disagreement between
+                      the two is a judgement call.
+                    type: object
+                    properties:
+                      fromFamily:
+                        type: string
+                        nullable: true
+                      fromSeniority:
+                        type: string
+                        nullable: true
+                      fromSource:
+                        type: string
+                        nullable: true
+                      toFamily:
+                        type: string
+                        nullable: true
+                      toSeniority:
+                        type: string
+                        nullable: true
+                      toSource:
+                        type: string
+                        nullable: true
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+        '404':
+          description: No alias for that key
+
+  /api/admin/job-titles/aliases/decision:
+    post:
+      operationId: decideJobTitleAlias
+      summary: Approve or reject a job title recommendation (admin only)
+      description: >-
+        Approving governs every FUTURE write immediately; it does not rewrite rows already stored,
+        which is a separate previewed step. An approval of a title the catalogue was simply missing
+        is recorded as "promoted" rather than "approved" and curates the title under its own
+        spelling: a spelling the catalogue holds is canonical by definition, so an approved alias
+        for it is refused by the database in both directions. Which of the two happens is decided
+        by the keys, not by the admin. A rejection changes nothing and stops the title being asked
+        about again.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - key
+                - decision
+              properties:
+                key:
+                  type: string
+                decision:
+                  type: string
+                  enum: [approved, rejected]
+                title:
+                  description: >-
+                    The admin's answer, which may differ from what was proposed. Required for an
+                    approval where the recommendation named no title; ignored for a rejection.
+                  type: string
+      responses:
+        '200':
+          description: The decision as recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  state:
+                    type: string
+                    enum: [approved, promoted, rejected]
+                  title:
+                    type: string
+                  catalogueId:
+                    type: integer
+        '400':
+          description: Not a proposal, or no usable title
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+        '404':
+          description: No alias for that key
+
+  /api/admin/job-titles/aliases/apply:
+    post:
+      operationId: applyJobTitleAlias
+      summary: Rewrite the rows already carrying this spelling (admin only)
+      description: >-
+        One transaction, with an audit row per rewritten row, so a partial application with no
+        record of half of it cannot happen. Refused with applied=false and reason=stale_preview
+        when the affected set has changed since the preview.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - key
+                - fingerprint
+              properties:
+                key:
+                  type: string
+                fingerprint:
+                  description: The digest from the preview the admin actually looked at.
+                  type: string
+      responses:
+        '200':
+          description: What was rewritten, or why nothing was
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  applied:
+                    type: boolean
+                  rows:
+                    type: integer
+                  title:
+                    type: string
+                  reason:
+                    type: string
+                    enum: [stale_preview]
+        '400':
+          description: Not an accepted alias
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+        '404':
+          description: No alias for that key
+
+  /api/admin/job-titles/aliases/retire:
+    post:
+      operationId: retireJobTitleAlias
+      summary: Withdraw an alias and put back what it can prove it changed (admin only)
+      description: >-
+        Provenance, never inference. A row a bulk application rewrote is matched on its audit row
+        AND on the title still being what that application wrote, so a later legitimate change is
+        not overwritten; a row housed on write after the approval is matched on the key the trigger
+        stamps only when the alias actually fired. A row matching neither is counted and reported
+        for a person, because an incorrect automatic reversal is worse than a row somebody has to
+        look at.
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - key
+              properties:
+                key:
+                  type: string
+      responses:
+        '200':
+          description: What was put back, and what needs a person
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  state:
+                    type: string
+                  reverted:
+                    description: Rows a bulk application wrote and that still held what it wrote.
+                    type: integer
+                  housedReverted:
+                    description: Rows the alias housed on write, restored to what was submitted.
+                    type: integer
+                  superseded:
+                    description: >-
+                      Rows whose title has moved on since. Recorded and deliberately not rewritten.
+                    type: integer
+                  needsReview:
+                    description: Rows carrying the canonical title that cannot be attributed.
+                    type: integer
+        '400':
+          description: Not an approved alias
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+        '404':
+          description: No alias for that key
+
+  /api/admin/job-titles/aliases/applications:
+    get:
+      operationId: jobTitleAliasApplications
+      summary: Everything one alias has ever changed (admin only)
+      tags:
+        - Admin
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: key
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - in: query
+          name: offset
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Audit rows, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key:
+                    type: string
+                  count:
+                    type: integer
+                  applications:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        source:
+                          type: string
+                          enum: [manager, interview_review]
+                        rowId:
+                          type: string
+                        oldTitle:
+                          type: string
+                        newTitle:
+                          type: string
+                        outcome:
+                          type: string
+                          enum: [applied, reverted, superseded]
+                        revertedTo:
+                          description: >-
+                            What the title actually became after the reversal, read back after the
+                            housing trigger ran, so an imperfect restore says so.
+                          type: string
+                          nullable: true
+                        appliedAt:
+                          type: string
+        '401':
+          description: Unauthorized
+        '403':
+          description: Not an admin
+
   # ── Role normalization ──────────────────────────────────────────────────────
   # Titles are free text, so the same job arrives as "Senior Manager", "Sr. Manager" and "sr mgr".
   # The database normalizes the string on write (V49); these endpoints assign meaning to the
@@ -7077,6 +7594,334 @@ paths:
         '403':
           description: Forbidden
 
+  # ── Analytics readiness (admin only) ──────────────────────────────────────
+  #
+  # Whether the platform holds enough genuine employee feedback to support a
+  # commercial analytics product, computed from the database. Admin only,
+  # enforced in AdminHandler.withReadiness through requireAdminPublic.
+  #
+  # Nothing here is public. The figures say how saleable the corpus is, which is
+  # a business question and not a visitor's business, and the cohort breakdowns
+  # would be a disclosure surface if they were.
+  /api/admin/analytics-readiness:
+    get:
+      operationId: analyticsReadinessOverview
+      summary: Headline readiness figures, product lines, coverage and freshness (admin only)
+      tags:
+        - Admin
+      responses:
+        '200':
+          description: Totals, coverage, freshness, configured product lines and the disclaimers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  totals:
+                    type: object
+                  coverage:
+                    type: object
+                  freshness:
+                    type: object
+                  settings:
+                    type: object
+                  productLines:
+                    type: object
+                  disclaimer:
+                    type: object
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/dimension:
+    get:
+      operationId: analyticsReadinessDimension
+      summary: One row per cohort of a kind, with every criterion evaluated (admin only)
+      tags:
+        - Admin
+      parameters:
+        - in: query
+          name: type
+          required: true
+          description: The cohort kind.
+          schema:
+            type: string
+            enum: [platform, industry, company, country, role_family, seniority]
+        - in: query
+          name: limit
+          schema:
+            type: integer
+        - in: query
+          name: offset
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Cohorts with their criteria verdicts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dimension:
+                    type: string
+                  total:
+                    type: integer
+                  cohorts:
+                    type: array
+                    items:
+                      type: object
+        '400':
+          description: Unknown dimension, or a limit or offset out of range
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/maturity:
+    get:
+      operationId: analyticsReadinessMaturity
+      summary: Historical maturity for one cohort, window by window (admin only)
+      tags:
+        - Admin
+      parameters:
+        - in: query
+          name: type
+          required: true
+          schema:
+            type: string
+            enum: [platform, industry, company, country, role_family, seniority]
+        - in: query
+          name: key
+          required: true
+          description: The cohort key, for example an industry name or a company id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: >
+            Per-window volume, consistency and availability, the comparisons each window supports,
+            coverage gaps, projections and the reconstructed contribution series.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Unknown dimension or missing key
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/history:
+    get:
+      operationId: analyticsReadinessHistory
+      summary: Reconstructed and observed history for one cohort, kept apart (admin only)
+      tags:
+        - Admin
+      parameters:
+        - in: query
+          name: type
+          required: true
+          schema:
+            type: string
+            enum: [platform, industry, company, country, role_family, seniority]
+        - in: query
+          name: key
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: window
+          description: Snapshot window in months; 0 is all time.
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: >
+            Two series that are never concatenated: one reconstructed from contribution
+            timestamps, one observed from published snapshots, each carrying its own limitation.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Unknown dimension or missing key
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/benchmark:
+    get:
+      operationId: analyticsReadinessBenchmark
+      summary: One company against its industry, with that company excluded (admin only)
+      tags:
+        - Admin
+      parameters:
+        - in: query
+          name: companyId
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: >
+            Additive measures (counts and category sums) and non-additive measures (distinct
+            counts and concentration) labelled separately, because the second family cannot be
+            obtained by subtraction.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: companyId must be a number
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/criteria:
+    get:
+      operationId: analyticsReadinessCriteria
+      summary: The configured readiness criteria, product lines and maturity windows (admin only)
+      tags:
+        - Admin
+      responses:
+        '200':
+          description: Criteria with their thresholds and stored rationale
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+    put:
+      operationId: analyticsReadinessUpdateCriterion
+      summary: Change one criterion's threshold, allowance or enabled flag (admin only)
+      tags:
+        - Admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id:
+                  type: integer
+                  format: int64
+                threshold:
+                  type: number
+                absoluteAllowance:
+                  type: number
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: The updated criterion
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Nothing to change, or a negative value
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '404':
+          description: No criterion with that id
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/privacy:
+    put:
+      operationId: analyticsReadinessPrivacy
+      summary: Record a human privacy verdict for one cohort (admin only)
+      tags:
+        - Admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dimension, key, status]
+              properties:
+                dimension:
+                  type: string
+                  enum: [platform, industry, company, country, role_family, seniority]
+                key:
+                  type: string
+                status:
+                  type: string
+                  enum: [not_assessed, under_review, cleared, blocked]
+                note:
+                  type: string
+      responses:
+        '200':
+          description: The recorded verdict
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Unknown dimension, missing key or unknown status
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
+  /api/admin/analytics-readiness/snapshot:
+    post:
+      operationId: analyticsReadinessSnapshot
+      summary: Capture today's snapshot now, idempotently (admin only)
+      tags:
+        - Admin
+      responses:
+        '200':
+          description: >
+            ok with the row count, or skipped when this date is already published. Publication is
+            atomic, so a failed capture leaves nothing a reader can see.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  date:
+                    type: string
+                  outcome:
+                    type: string
+                    enum: [ok, skipped]
+                  rowsWritten:
+                    type: integer
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '503':
+          description: Analytics readiness is not configured
+
   /api/notifications:
     get:
       operationId: getNotifications
@@ -7468,6 +8313,104 @@ paths:
 
 components:
   schemas:
+    JobTitleAlias:
+      type: object
+      description: >-
+        One unrecognised spelling and what should become of it. A proposal houses nothing; only a
+        decision recorded by a person changes behaviour.
+      properties:
+        key:
+          description: The normalized title, after the acronym and department rules have run.
+          type: string
+        recommendation:
+          description: >-
+            existing - the spelling means a title the catalogue already holds. new - a title the
+            catalogue is missing. insufficient - it could not be told, which is a first-class
+            answer and not a failure.
+          type: string
+          enum: [existing, new, insufficient]
+        state:
+          description: >-
+            proposed - a cached recommendation. approved - in force, future writes are housed.
+            rejected - an admin disagreed. retired - an approved alias withdrawn. promoted - the
+            title was simply missing and is now curated under its own spelling.
+          type: string
+          enum: [proposed, approved, rejected, retired, promoted]
+        source:
+          description: ai, or manual once a person has decided. A manual row is never rewritten.
+          type: string
+          enum: [ai, manual]
+        canonicalTitle:
+          type: string
+          nullable: true
+        proposedTitle:
+          type: string
+          nullable: true
+        rationale:
+          description: One sentence, the model's or the admin's.
+          type: string
+          nullable: true
+        model:
+          type: string
+          nullable: true
+        promptVersion:
+          type: integer
+        candidates:
+          description: The catalogue titles that were offered, with their similarity scores.
+          type: object
+          nullable: true
+        classificationCarried:
+          description: >-
+            Whether a hand-made role family and seniority moved with the title when it was applied.
+          type: boolean
+        decidedAt:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+
+    JobTitleAliasPass:
+      type: object
+      description: What one resolution pass asked and what came back.
+      properties:
+        pass:
+          type: string
+          enum: [resolve, refresh]
+        asked:
+          type: integer
+        proposed:
+          type: integer
+        skipped:
+          type: integer
+        failed:
+          type: integer
+        titles:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+              title:
+                type: string
+              status:
+                description: >-
+                  proposed, or why nothing was: ai_paused, budget_exhausted, already_in_flight,
+                  attempts_exhausted, skipped, failed.
+                type: string
+              recommendation:
+                type: string
+                nullable: true
+              suggested:
+                type: string
+                nullable: true
+              reason:
+                type: string
+                nullable: true
+              detail:
+                type: string
+                nullable: true
+
     ContributionDraft:
       type: object
       description: >-

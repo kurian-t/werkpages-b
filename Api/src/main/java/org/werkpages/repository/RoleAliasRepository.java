@@ -308,6 +308,93 @@ public class RoleAliasRepository {
             .map(rows -> rows.iterator().hasNext());
     }
 
+    /**
+     * The nearest title this product already knows, for each title given, or no row for it.
+     *
+     * <p>THE APPROVAL PATH IS WHERE A NEW SPELLING BECOMES PERMANENT. A submission or a
+     * reconstructed candidate carries whatever its title was typed or researched as, and approving
+     * it publishes that spelling into the used tier of {@code suggestTitles} — where the next
+     * person copies it. "Software Engineer Manager" reached eleven profiles that way while
+     * "Software Engineering Manager" sat on three, and the picker offered both.
+     *
+     * <p>Only titles the product does NOT already know are considered. A stored title whose
+     * normalized form is already a used spelling or a catalogue entry is the house spelling by
+     * definition, there is nothing to suggest for it, and leaving it out keeps the similarity join
+     * to the handful of rows per page that are actually unrecognised.
+     *
+     * <p><b>The score cannot make the suggestion right, which is why nothing applies one
+     * automatically.</b> The production sweep of 2026-12-16 scored "Chief Executive" against
+     * "Executive Chef" at 0.72 — above any threshold worth having, and plainly wrong. The score
+     * travels with the suggestion so an admin can see how near it is, and an admin decides.
+     *
+     * @param titles the stored titles on the page, in any order, duplicates allowed
+     * @param minScore trigram similarity floor; below it nothing is offered at all
+     */
+    public Future<RowSet<Row>> findNearestKnownTitles(List<String> titles, double minScore) {
+        return db.preparedQuery("""
+                WITH input AS (
+                    SELECT DISTINCT t AS raw, normalize_role_title(t) AS norm
+                      FROM unnest($1::TEXT[]) AS t
+                     WHERE t IS NOT NULL
+                       AND normalize_role_title(t) IS NOT NULL
+                ),
+                /*
+                  The same two sources suggestTitles ranks, and for the same reason: a manager's
+                  title and the role somebody interviewed for are one vocabulary, and keeping them
+                  apart would let the two halves of the product drift into different spellings of
+                  the same job.
+                */
+                used AS (
+                    SELECT norm,
+                           MODE() WITHIN GROUP (ORDER BY display) AS display,
+                           count(*)::BIGINT                       AS uses
+                      FROM (
+                            SELECT m.title_normalized AS norm, m.title AS display
+                              FROM managers m
+                             WHERE m.title_normalized IS NOT NULL
+                               AND m.approval_status IN ('approved','ghost')
+                               AND (m.external_id IS NULL OR m.external_id NOT LIKE 'seed_%')
+                            UNION ALL
+                            SELECT normalize_role_title(ir.role_category), ir.role_category
+                              FROM interview_reviews ir
+                             WHERE ir.role_category IS NOT NULL
+                               AND ir.deleted_at IS NULL
+                           ) t
+                     WHERE t.norm IS NOT NULL
+                     GROUP BY t.norm
+                ),
+                pool AS (
+                    SELECT norm, display, uses, 0 AS tier FROM used
+                    UNION ALL
+                    -- The curated vocabulary, minus anything the used tier already says, so a
+                    -- sector with no rows yet still has its own words to be pointed at.
+                    SELECT jt.match_key, jt.title, 0::BIGINT, 1
+                      FROM job_titles jt
+                     WHERE NOT EXISTS (SELECT 1 FROM used u WHERE u.norm = jt.match_key)
+                ),
+                unknown AS (
+                    SELECT i.* FROM input i
+                     WHERE NOT EXISTS (SELECT 1 FROM pool p WHERE p.norm = i.norm)
+                )
+                SELECT DISTINCT ON (u.raw)
+                       u.raw                          AS stored_title,
+                       p.display                      AS suggested_title,
+                       p.uses                          AS usage_count,
+                       p.tier                          AS tier,
+                       similarity(p.norm, u.norm)      AS score
+                  FROM unknown u
+                  JOIN pool p ON similarity(p.norm, u.norm) >= $2
+                 ORDER BY u.raw,
+                          similarity(p.norm, u.norm) DESC,
+                          -- A spelling people here already use, ahead of a catalogue entry nobody
+                          -- has picked yet, when the two are equally near.
+                          p.tier ASC,
+                          p.uses DESC,
+                          p.display ASC
+                """)
+            .execute(Tuple.of(titles.toArray(new String[0]), minScore));
+    }
+
     public Future<Row> findCoverage() {
         return db.preparedQuery("""
                 SELECT COUNT(DISTINCT m.title_normalized)                                AS distinct_titles,

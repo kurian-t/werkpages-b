@@ -1269,6 +1269,235 @@ public class AnthropicClient {
         return promise.future();
     }
 
+    // ── unrecognised job titles ──────────────────────────────────────────────
+
+    /**
+     * The model this question uses.
+     *
+     * <p>Haiku 5.5, not the pinned {@link #MODEL}. The judgement is a short vocabulary comparison
+     * with no retrieval and no searching, which is the shape Haiku is for, and it is a tenth of
+     * the price of the review model. Overridable so an operator can move it without a release.
+     */
+    private static final String TITLE_MODEL_DEFAULT = "claude-haiku-5-5";
+
+    public static String titleModel() {
+        String configured = System.getenv("TITLE_ALIAS_MODEL");
+        return configured == null || configured.isBlank() ? TITLE_MODEL_DEFAULT : configured;
+    }
+
+    /**
+     * Bumped whenever the wording below changes.
+     *
+     * <p>It is part of the ledger fingerprint and part of the stored proposal, so a prompt edit
+     * both allows the question to be asked again and is visible in the audit as the reason a
+     * recommendation changed. Nothing else would record that an edit happened.
+     */
+    public static final int TITLE_PROMPT_VERSION = 1;
+
+    /** Small: the answer is one object with one sentence of reasoning. */
+    private static final int TITLE_MAX_TOKENS = 400;
+
+    /**
+     * NO SEARCHES. Deliberately. Whether "Software Engineer Manager" means the same job as
+     * "Software Engineering Manager" is a question about this product's vocabulary, and nothing
+     * on the public internet is evidence about it. A search here would spend money to import
+     * somebody else's spelling conventions.
+     */
+    public static final int TITLE_MAX_SEARCHES = 0;
+
+    /**
+     * The bound on what goes IN, enforced by the caller, so {@link MeteredCall} can reserve a real
+     * worst case. One title, its usage count and at most twelve candidates is well inside this.
+     */
+    public static final int TITLE_MAX_INPUT_TOKENS = 1200;
+
+    /** A catalogue title offered as a possible answer, with how near it scored. */
+    public record TitleCandidate(String title, long usageCount, double score) {}
+
+    /**
+     * What is being asked about: one unrecognised title and the catalogue entries near it.
+     *
+     * @param submittedTitle the title as it is stored, which is what a person will read
+     * @param usageCount     how many visible profiles carry it
+     * @param candidates     catalogue titles retrieved by trigram similarity, nearest first
+     */
+    public record TitleQuestion(String submittedTitle, long usageCount,
+                                List<TitleCandidate> candidates) {}
+
+    /**
+     * The answer, in the three shapes the alias store accepts.
+     *
+     * <p>{@code recommendation} is one of {@code existing}, {@code new} or {@code insufficient},
+     * and those are the values {@code job_title_aliases.recommendation} checks for. The model is
+     * never forced to choose a title: {@code insufficient} is a first-class answer and the prompt
+     * says so, because a wrong match is applied to every profile carrying the title and a refusal
+     * costs one person one look.
+     *
+     * @param recommendation existing | new | insufficient
+     * @param title          the catalogue title for {@code existing}, the proposed one for
+     *                       {@code new}, null for {@code insufficient}
+     * @param reason         one sentence, shown to the admin
+     */
+    public record TitleRecommendation(String recommendation, String title, String reason,
+                                      int inputTokens, int outputTokens) {}
+
+    private static final String TITLE_SYSTEM = """
+        You decide whether a job title somebody typed into a website is the same job as a title \
+        that is already in the site's catalogue.
+
+        You will be given one submitted title and a list of catalogue titles that are textually \
+        near it. Answer with ONE JSON object and nothing else:
+
+          {"recommendation": "existing", "title": "<exact catalogue title>", "reason": "<one sentence>"}
+          {"recommendation": "new",      "title": "<the title in house spelling>", "reason": "<one sentence>"}
+          {"recommendation": "insufficient", "title": null, "reason": "<one sentence>"}
+
+        Use "existing" ONLY when the submitted title means the same job at the same level in the \
+        same function as one of the candidates, and copy that candidate's text EXACTLY. Do not \
+        name a title that is not in the list.
+
+        These are NOT the same job, however similar the words are:
+        - a different seniority. "Senior Engineer" is not "Engineer". "Head of X" is not "X".
+        - a different function or department. "Marketing Manager" is not "Product Manager".
+        - a different kind of role. "Chief Executive" is not "Executive Chef".
+
+        These ARE the same job:
+        - a misspelling. "Enginneer" is "Engineer".
+        - a grammatical variant of the same words. "Software Engineer Manager" is \
+        "Software Engineering Manager".
+        - an abbreviation of the same words, spelled out.
+
+        Use "new" when the submitted title is a real, well-formed job title that the catalogue \
+        genuinely does not have. Give it in house spelling:
+        - full words, not abbreviations. Write "Vice President", not "VP".
+        - an abbreviation may follow the full words in brackets: "Human Resources (HR)".
+        - the role before the department: "Director of Operations", not "Operations, Director".
+        - title case.
+
+        Use "insufficient" when you cannot tell. That includes a title too vague to place \
+        ("Manager", "Team Lead" with no function), something that is not a job title at all, \
+        text garbled beyond recognition, and any case where the nearest candidate is close in \
+        spelling but you are not confident it is the same job.
+
+        NEVER GUESS. An "existing" answer is applied to every profile carrying the submitted \
+        title, so a wrong one rewrites real people's job titles. "insufficient" costs one person \
+        one look. Prefer it whenever you are unsure.
+        """;
+
+    /**
+     * Asks whether one unrecognised title is a variant of something already known.
+     *
+     * <p><b>A candidate the model invents is refused here, not stored.</b> The reply is checked
+     * against the list that was offered, case-insensitively and whitespace-insensitively, and an
+     * {@code existing} naming anything else becomes {@code insufficient} with the reason saying so.
+     * Without that check a hallucinated title would fail the alias store's foreign key at write
+     * time, which is a later and far less legible place to find out.
+     */
+    public Future<TitleRecommendation> recommendTitle(TitleQuestion question) {
+        if (question == null || question.submittedTitle() == null
+                             || question.submittedTitle().isBlank()) {
+            return Future.failedFuture("a title is required");
+        }
+        Promise<TitleRecommendation> promise = Promise.promise();
+
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("Submitted title: ").append(question.submittedTitle()).append('\n');
+        prompt.append("Profiles carrying it: ").append(question.usageCount()).append('\n');
+        prompt.append("\nCatalogue titles near it:\n");
+        if (question.candidates() == null || question.candidates().isEmpty()) {
+            prompt.append("(none)\n");
+        } else {
+            for (TitleCandidate c : question.candidates()) {
+                prompt.append("- ").append(c.title())
+                      .append(" (used by ").append(c.usageCount())
+                      .append(" profiles, similarity ")
+                      .append(String.format("%.2f", c.score())).append(")\n");
+            }
+        }
+
+        String body = new JsonObject()
+            .put("model", titleModel())
+            .put("max_tokens", TITLE_MAX_TOKENS)
+            .put("system", TITLE_SYSTEM)
+            .put("messages", new JsonArray().add(
+                new JsonObject().put("role", "user").put("content", prompt.toString())))
+            .encode();
+
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(URI.create(apiUrl))
+            .timeout(Duration.ofSeconds(45))
+            .header("x-api-key", apiKey)
+            .header("anthropic-version", API_VERSION)
+            .header("content-type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+
+        vertx.executeBlocking(() -> {
+            refuseIfPaused("job title recommendation");
+            HttpResponse<String> response = httpClient.send(request,
+                                                            HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new RuntimeException("Anthropic API error " + response.statusCode()
+                                         + ": " + response.body());
+            }
+            JsonObject parsed = new JsonObject(response.body());
+            String text = parsed.getJsonArray("content").getJsonObject(0)
+                                .getString("text", "").strip();
+            int start = text.indexOf('{');
+            int end   = text.lastIndexOf('}');
+            if (start < 0 || end < start) {
+                throw new RuntimeException("no JSON object in title response: " + text);
+            }
+            JsonObject answer = new JsonObject(text.substring(start, end + 1));
+
+            JsonObject usage = parsed.getJsonObject("usage", new JsonObject());
+            int in  = usage.getInteger("input_tokens",  TITLE_MAX_INPUT_TOKENS);
+            int out = usage.getInteger("output_tokens", TITLE_MAX_TOKENS);
+
+            String recommendation = answer.getString("recommendation", "").trim().toLowerCase();
+            String title  = answer.getString("title");
+            String reason = answer.getString("reason", "");
+            if (title != null && title.isBlank()) title = null;
+
+            if (!List.of("existing", "new", "insufficient").contains(recommendation)) {
+                return new TitleRecommendation("insufficient", null,
+                    "the model answered with an unrecognised recommendation (" + recommendation
+                  + "), so nothing is proposed", in, out);
+            }
+            if ("existing".equals(recommendation)) {
+                String matched = matchOffered(title, question.candidates());
+                if (matched == null) {
+                    return new TitleRecommendation("insufficient", null,
+                        "the model named \"" + title + "\", which was not one of the catalogue "
+                      + "titles offered, so it is not proposed", in, out);
+                }
+                return new TitleRecommendation("existing", matched, reason, in, out);
+            }
+            if ("new".equals(recommendation) && title == null) {
+                return new TitleRecommendation("insufficient", null,
+                    "the model recommended a new title but did not give one", in, out);
+            }
+            return new TitleRecommendation(recommendation,
+                                           "insufficient".equals(recommendation) ? null : title,
+                                           reason, in, out);
+        }).onSuccess(promise::complete).onFailure(promise::fail);
+
+        return promise.future();
+    }
+
+    /** The offered candidate the model named, by its own text, or null if it named none. */
+    private static String matchOffered(String named, List<TitleCandidate> offered) {
+        if (named == null || offered == null) return null;
+        String want = named.trim().replaceAll("\\s+", " ");
+        for (TitleCandidate c : offered) {
+            if (c.title() != null && c.title().trim().replaceAll("\\s+", " ")
+                                                     .equalsIgnoreCase(want)) {
+                return c.title();
+            }
+        }
+        return null;
+    }
+
     private static String buildPrompt(ManagerProfile a, ManagerProfile b) {
         return """
             Are these two manager profiles likely the same person?

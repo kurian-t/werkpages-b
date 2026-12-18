@@ -69,9 +69,15 @@ public class AiBudgetRepository {
     public static final String WS_PUBLISHED_QUALITY = "published_quality";
     /** Claim research, shared by the three above and cached across all of them. */
     public static final String WS_RESEARCH          = "research";
+    /**
+     * Resolving an unrecognised job title against the catalogue. Separately budgeted since V139,
+     * so a heavy discovery day cannot starve it and a runaway title pass cannot starve discovery.
+     */
+    public static final String WS_TITLE_ALIAS       = "title_alias";
 
-    public static final String OP_IDENTITY = "identity";
-    public static final String OP_RESEARCH = "research";
+    public static final String OP_IDENTITY    = "identity";
+    public static final String OP_RESEARCH    = "research";
+    public static final String OP_TITLE_ALIAS = "title_alias";
 
     private final SqlClient db;
 
@@ -311,6 +317,59 @@ public class AiBudgetRepository {
                 }
                 return chain.map(done -> new int[]{ toRelease.size(), toSettle.size() });
             });
+    }
+
+    /**
+     * How many times an operation has already been PAID FOR, counted off the ledger itself.
+     *
+     * <h2>Why this is needed at all</h2>
+     *
+     * <p>{@code ai_budget_fingerprint} is unique on the fingerprint alone, partial on the live
+     * states, so a settled reservation holds its key for ever. That is correct accounting - a
+     * dispatched call that then failed may well have been billed and must not be released - but it
+     * means a fingerprint can be reserved exactly once in the lifetime of the system.
+     *
+     * <p>So a caller that wants to be able to ASK AGAIN has to vary the key, and it has to vary it
+     * from something durable. {@link org.werkpages.service.CandidateIdentityResolver} does this
+     * with an attempt ordinal counted off the candidate's own rows. A job with nothing of its own
+     * to count - a title resolution that failed writes no alias row, by design, because a failure
+     * is not a verdict - counts the ledger instead, which is the record of what has been paid for.
+     *
+     * <h2>SETTLED ONLY, and this is the subtle part</h2>
+     *
+     * <p>A {@code reserved} or {@code dispatched} row means a call is IN FLIGHT right now, and it
+     * is deliberately not counted. A concurrent caller must therefore compute the SAME ordinal and
+     * land on the SAME fingerprint, which the unique index then refuses - that refusal is the whole
+     * mechanism by which two operators pressing the same button pay once. Counting in-flight work
+     * would hand the second caller the next ordinal, a key nothing holds, and both would pay.
+     *
+     * <p>A {@code released} row is not counted either, for a different reason: releasing happens
+     * only where the failure ESTABLISHED that nothing reached the provider, so it was never an
+     * attempt and must not consume the allowance.
+     *
+     * <p>The cost of this is bounded and known: a reservation stuck in {@code dispatched} because a
+     * process died keeps refusing the question until {@link #recoverStale} settles it, which is
+     * exactly what that sweep is for.
+     *
+     * <p><b>Not index-assisted.</b> {@code starts_with} rather than {@code LIKE} so that an
+     * underscore or a percent in a normalised title cannot match more keys than it should, and a
+     * plain btree under the database's collation could not have served the prefix either way.
+     * Accepted: this runs once per distinct
+     * title in an operator-triggered pass over tens of titles, against a table holding one row per
+     * paid call. Should either of those stop being true, the fix is an index with
+     * {@code text_pattern_ops}, not a cached counter.
+     *
+     * @param fingerprintPrefix everything in the key before the attempt ordinal
+     */
+    public Future<Integer> countAttempts(String fingerprintPrefix) {
+        return db.preparedQuery("""
+                SELECT count(*)::INT AS n
+                  FROM ai_budget_reservations
+                 WHERE starts_with(fingerprint, $1)
+                   AND state IN ('settled','abandoned')
+                """)
+            .execute(Tuple.of(fingerprintPrefix))
+            .map(rows -> rows.iterator().next().getInteger("n"));
     }
 
     /** Today's position for one workstream, for the metrics and the admin page. */

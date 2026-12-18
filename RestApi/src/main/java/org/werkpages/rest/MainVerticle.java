@@ -436,6 +436,18 @@ public class MainVerticle extends AbstractVerticle {
                                     "purchased-verdict import skipped: " + err.getMessage()));
                         }
 
+                        /*
+                          ANALYTICS READINESS. No AI key needed and no feature flag: every figure
+                          it reports is computed from the database, so it is either correct or it
+                          is a bug, and there is nothing for a flag to protect. The pool rather
+                          than the client, because the daily snapshot capture publishes its whole
+                          date in one transaction.
+                        */
+                        final org.werkpages.service.AnalyticsReadinessService analyticsReadinessService =
+                            new org.werkpages.service.AnalyticsReadinessService(
+                                new org.werkpages.repository.AnalyticsReadinessRepository(Database.getClient()),
+                                Database.getPool());
+
                         MaintenanceSweep maintenanceSweep = new MaintenanceSweep(reviewRepo, managerRepo, companyRepo,
                                              proofChallengeRepo, confidenceRepo,
                                              new BrandfetchClient(vertx, brandfetchClientId),
@@ -461,7 +473,11 @@ public class MainVerticle extends AbstractVerticle {
                             // Observation retention, candidate expiry, reservation recovery and the
                             // dual-write drift check, all on the existing daily schedule. A second
                             // timer would be a second thing to forget.
-                            .withDiscovery(discoveryService);
+                            .withDiscovery(discoveryService)
+                            // The daily Analytics Readiness capture. WerkPages only: it is the
+                            // sole executor of shared scheduled jobs, and two processes capturing
+                            // the same date would race on one primary key.
+                            .withAnalyticsReadiness(analyticsReadinessService);
                         /*
                           TWO TIMERS, deliberately. The daily one is housekeeping over expiries
                           and retention; the five-minute one is the manager review queue, which
@@ -608,8 +624,24 @@ public class MainVerticle extends AbstractVerticle {
                         ManagersHandler      managersHandler      = new ManagersHandler(managerService, vertx, jwtAuth)
                                                                     .withDiscovery(discoveryService);
                         ReportsHandler       reportsHandler       = new ReportsHandler(reportService);
+                        /*
+                          JOB TITLE ALIASES. Null when there is no Anthropic key, like every other
+                          AI-backed job here, and the endpoints then answer 503 rather than
+                          pretending. The alias STORE and the housing trigger are in the database
+                          and work regardless: a deployment with no key still houses titles, still
+                          honours decisions already made, and simply cannot propose new ones.
+                        */
+                        final org.werkpages.repository.JobTitleAliasRepository jobTitleAliasRepo =
+                            new org.werkpages.repository.JobTitleAliasRepository(Database.getPool());
+                        final org.werkpages.service.JobTitleAliasService jobTitleAliasService =
+                            anthropicClient == null ? null
+                            : new org.werkpages.service.JobTitleAliasService(
+                                  jobTitleAliasRepo, aiBudgetRepo, anthropicClient);
+
                         AdminHandler         adminHandler         = new AdminHandler(adminService, deduplicationJob, industryJob, roleService)
                                                                     .withCompanyStats(companyStatsRebuilder)
+                                                                    .withJobTitleAliases(jobTitleAliasService)
+                                                                    .withAnalyticsReadiness(analyticsReadinessService)
                                                                     .withDiscovery(discoveryService);
                         NotificationsHandler notificationsHandler = new NotificationsHandler(notifService);
                         ResumesHandler       resumesHandler       = new ResumesHandler(resumeService);
@@ -803,6 +835,17 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("suggestRoles",             adminHandler::handleSuggestRoles);
                         routerFactory.addHandlerByOperationId("listRoleAliases",          adminHandler::handleListRoleAliases);
                         routerFactory.addHandlerByOperationId("classifyRoles",            adminHandler::handleClassifyRoles);
+                        routerFactory.addHandlerByOperationId("nearestRoleTitles",        adminHandler::handleNearestRoleTitles);
+
+                        // ── job title aliases: the model proposes, an admin decides ──────────
+                        routerFactory.addHandlerByOperationId("listJobTitleAliases",      adminHandler::handleListJobTitleAliases);
+                        routerFactory.addHandlerByOperationId("resolveJobTitleAliases",   adminHandler::handleResolveJobTitleAliases);
+                        routerFactory.addHandlerByOperationId("refreshJobTitleAliases",   adminHandler::handleRefreshJobTitleAliases);
+                        routerFactory.addHandlerByOperationId("previewJobTitleAlias",     adminHandler::handlePreviewJobTitleAlias);
+                        routerFactory.addHandlerByOperationId("decideJobTitleAlias",      adminHandler::handleDecideJobTitleAlias);
+                        routerFactory.addHandlerByOperationId("applyJobTitleAlias",       adminHandler::handleApplyJobTitleAlias);
+                        routerFactory.addHandlerByOperationId("retireJobTitleAlias",      adminHandler::handleRetireJobTitleAlias);
+                        routerFactory.addHandlerByOperationId("jobTitleAliasApplications", adminHandler::handleJobTitleAliasApplications);
                         routerFactory.addHandlerByOperationId("setRoleAlias",             adminHandler::handleSetRoleAlias);
                         routerFactory.addHandlerByOperationId("adminCreateCareerEntry",   adminHandler::handleCreateCareerEntry);
                         routerFactory.addHandlerByOperationId("adminUpdateCareerEntry",   adminHandler::handleUpdateCareerEntry);
@@ -810,6 +853,26 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminResolveCareerStage",  adminHandler::handleResolveCareerStage);
                         routerFactory.addHandlerByOperationId("getAdminCountryStats",     adminHandler::handleGetCountryStats);
                         routerFactory.addHandlerByOperationId("getAdminGrowthStats",      adminHandler::handleGetGrowthStats);
+
+                        // ── analytics readiness: can this data be sold, and to whom ──────────
+                        routerFactory.addHandlerByOperationId("analyticsReadinessOverview",
+                            adminHandler::handleAnalyticsReadinessOverview);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessDimension",
+                            adminHandler::handleAnalyticsReadinessDimension);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessMaturity",
+                            adminHandler::handleAnalyticsReadinessMaturity);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessHistory",
+                            adminHandler::handleAnalyticsReadinessHistory);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessBenchmark",
+                            adminHandler::handleAnalyticsReadinessBenchmark);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessCriteria",
+                            adminHandler::handleAnalyticsReadinessCriteria);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessUpdateCriterion",
+                            adminHandler::handleAnalyticsReadinessUpdateCriterion);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessPrivacy",
+                            adminHandler::handleAnalyticsReadinessPrivacy);
+                        routerFactory.addHandlerByOperationId("analyticsReadinessSnapshot",
+                            adminHandler::handleAnalyticsReadinessSnapshot);
                         // The optional recovery tool. Normal accuracy needs neither of these.
                         routerFactory.addHandlerByOperationId("maintainCompanyStats", adminHandler::handleCompanyStatsMaintain);
                         routerFactory.addHandlerByOperationId("rebuildCompanyStats",  adminHandler::handleCompanyStatsRebuild);

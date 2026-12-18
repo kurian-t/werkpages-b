@@ -167,3 +167,7 @@ V133__manager_title_fallback.sql  -179378086
 V134__clear_guessed_manager_logo_snapshots.sql  919234879
 V135__candidate_roles.sql  1854521936
 V136__retire_placeholder_when_a_genuine_rating_lands.sql  270268857
+V137__repair_misspelled_job_titles.sql  1112317482
+V138__job_title_aliases.sql  -1542326477
+V139__title_alias_budget_workstream.sql  549014324
+V140__analytics_readiness.sql  1793928655

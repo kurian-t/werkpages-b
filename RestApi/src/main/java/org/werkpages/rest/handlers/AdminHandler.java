@@ -10,6 +10,7 @@ import org.werkpages.service.DeduplicationJob;
 import org.werkpages.service.IndustryClassificationJob;
 import org.werkpages.service.CompanyStatsRebuilder;
 import org.werkpages.service.RoleService;
+import org.werkpages.service.JobTitleAliasService;
 
 import java.util.UUID;
 
@@ -28,6 +29,8 @@ public class AdminHandler {
       503 rather than pretending to have run, which is the same shape as the AI jobs above.
     */
     private CompanyStatsRebuilder           companyStats;
+    /* Optional, like companyStats. See withJobTitleAliases. */
+    private JobTitleAliasService            jobTitleAliases;
 
     public AdminHandler(AdminService service) {
         this(service, null, null);
@@ -58,6 +61,18 @@ public class AdminHandler {
      */
     public AdminHandler withCompanyStats(CompanyStatsRebuilder companyStats) {
         this.companyStats = companyStats;
+        return this;
+    }
+
+    /**
+     * Wires job title alias resolution.
+     *
+     * <p>A setter for the same reason as the one above: four constructor overloads is already one
+     * too many. Absent, the endpoints answer 503 rather than pretending to have run - which is the
+     * state a deployment with no Anthropic key is in, and saying so is better than a silent nothing.
+     */
+    public AdminHandler withJobTitleAliases(JobTitleAliasService jobTitleAliases) {
+        this.jobTitleAliases = jobTitleAliases;
         return this;
     }
 
@@ -745,6 +760,36 @@ public class AdminHandler {
 
     // ── Role normalization ────────────────────────────────────────────────────
 
+    /**
+     * POST /api/admin/roles/nearest — the nearest known title for each title on a queue page.
+     *
+     * <p>ONE REQUEST FOR THE WHOLE PAGE, which is the only shape this may take. The queue renders
+     * up to 50 submissions plus the candidate lists beside them, and asking per row is exactly the
+     * fan-out that made RateMyManagers production answer "Too many requests" to an admin page load
+     * on 2026-12-06. {@link AdminService#getPendingManagers} carries that scar in its own comment.
+     *
+     * <p>Admin-gated even though job titles are public and {@link #handleSuggestRoles} is not. This
+     * answers a different question - "what is the house spelling of this particular stored title" -
+     * and only the approval queue asks it.
+     */
+    public void handleNearestRoleTitles(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        JsonObject body = ctx.body() != null ? ctx.body().asJsonObject() : null;
+        io.vertx.core.json.JsonArray titles = body == null ? null : body.getJsonArray("titles");
+        if (titles == null) { bad(ctx, "titles is required"); return; }
+
+        java.util.List<String> wanted = new java.util.ArrayList<>();
+        for (Object t : titles) {
+            if (t instanceof String s && !s.isBlank()) wanted.add(s);
+        }
+
+        service.requireAdminPublic(auth0Id)
+            .compose(adminId -> roleService.nearestKnownTitles(wanted))
+            .onSuccess(json -> ctx.response().setStatusCode(200)
+                .putHeader("Content-Type", "application/json").end(json.encode()))
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
     /** GET /api/admin/roles — the alias table in frequency order, plus coverage. */
     public void handleListRoleAliases(RoutingContext ctx) {
         String auth0Id = ctx.get("auth0Id");
@@ -1299,6 +1344,292 @@ public class AdminHandler {
     }
 
     private ManagerDiscoveryService discovery;
+
+    // ── job title aliases ────────────────────────────────────────────────────
+    //
+    // An unrecognised spelling is either a variant of a title the catalogue holds or a title the
+    // catalogue was missing, and no rule can tell those apart. The model proposes; an ADMIN
+    // decides; the database is what makes a decision take effect. Nothing here applies anything
+    // on its own.
+
+    /** GET /api/admin/job-titles/aliases */
+    public void handleListJobTitleAliases(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        String state   = ctx.queryParams().get("state");
+        int limit      = parseIntOr(ctx.queryParams().get("limit"), 100);
+        int offset     = parseIntOr(ctx.queryParams().get("offset"), 0);
+
+        withAliases(ctx, adminId -> jobTitleAliases.list(state, limit, offset));
+    }
+
+    /** POST /api/admin/job-titles/aliases/resolve */
+    public void handleResolveJobTitleAliases(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        int limit = body.getInteger("limit", 25);
+        withAliases(ctx, adminId -> jobTitleAliases.resolveUnresolved(limit));
+    }
+
+    /** POST /api/admin/job-titles/aliases/refresh */
+    public void handleRefreshJobTitleAliases(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        int limit = body.getInteger("limit", 25);
+        withAliases(ctx, adminId -> jobTitleAliases.refreshProposals(limit));
+    }
+
+    /** GET /api/admin/job-titles/aliases/preview */
+    public void handlePreviewJobTitleAlias(RoutingContext ctx) {
+        String key = ctx.queryParams().get("key");
+        if (key == null || key.isBlank()) { bad(ctx, "key is required"); return; }
+        withAliases(ctx, adminId -> jobTitleAliases.preview(key));
+    }
+
+    /** POST /api/admin/job-titles/aliases/decision */
+    public void handleDecideJobTitleAlias(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        String key      = body.getString("key");
+        String decision = body.getString("decision");
+        String title    = body.getString("title");
+        if (key == null || key.isBlank())           { bad(ctx, "key is required"); return; }
+        if (decision == null || decision.isBlank()) { bad(ctx, "decision is required"); return; }
+        withAliases(ctx, adminId -> jobTitleAliases.decide(key, decision, title, adminId));
+    }
+
+    /** POST /api/admin/job-titles/aliases/apply */
+    public void handleApplyJobTitleAlias(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        String key         = body.getString("key");
+        String fingerprint = body.getString("fingerprint");
+        if (key == null || key.isBlank()) { bad(ctx, "key is required"); return; }
+        withAliases(ctx, adminId -> jobTitleAliases.apply(key, fingerprint, adminId));
+    }
+
+    /** POST /api/admin/job-titles/aliases/retire */
+    public void handleRetireJobTitleAlias(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        String key = body.getString("key");
+        if (key == null || key.isBlank()) { bad(ctx, "key is required"); return; }
+        withAliases(ctx, adminId -> jobTitleAliases.retire(key, adminId));
+    }
+
+    /** GET /api/admin/job-titles/aliases/applications */
+    public void handleJobTitleAliasApplications(RoutingContext ctx) {
+        String key = ctx.queryParams().get("key");
+        int limit  = parseIntOr(ctx.queryParams().get("limit"), 100);
+        int offset = parseIntOr(ctx.queryParams().get("offset"), 0);
+        if (key == null || key.isBlank()) { bad(ctx, "key is required"); return; }
+        withAliases(ctx, adminId -> jobTitleAliases.applications(key, limit, offset));
+    }
+
+    /**
+     * Admin check, the 503 for an unwired deployment, and the one error mapping, in one place.
+     *
+     * <p>Eight endpoints with eight copies of this is eight chances for one of them to answer 500
+     * where the others answer 404. The service reports its refusals as messages, and the shapes
+     * are few enough to map here: a missing row is a 404 and everything the service itself refused
+     * is a 400. Anything else is a real failure and keeps its 500.
+     */
+    private void withAliases(RoutingContext ctx,
+                             java.util.function.Function<UUID, Future<JsonObject>> work) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .compose(adminId -> {
+                if (jobTitleAliases == null) {
+                    return Future.failedFuture(new IllegalStateException("not_configured"));
+                }
+                return work.apply(adminId);
+            })
+            .onSuccess(json -> ok(ctx, json))
+            .onFailure(err -> {
+                if (err instanceof IllegalStateException
+                    && "not_configured".equals(err.getMessage())) {
+                    ctx.response().setStatusCode(503)
+                        .putHeader("Content-Type", "application/json")
+                        .end(new JsonObject()
+                            .put("error", "Job title resolution is not configured")
+                            .encode());
+                    return;
+                }
+                /*
+                  Everything else the service refuses it refuses as a ServiceException carrying its
+                  own status - 404 for a title with no alias row, 409 for one already decided, 400
+                  for a title that cannot be used - and ManagersHandler.handleError maps that. A
+                  database failure has no status and keeps its 500, which is right: it is ours.
+                */
+                ManagersHandler.handleError(ctx, err);
+            });
+    }
+
+    // ── analytics readiness ──────────────────────────────────────────────────
+    //
+    // Whether the platform holds enough genuine employee feedback to support a commercial
+    // analytics product. Every figure is computed from the database; nothing here is
+    // hardcoded, nothing is AI-generated, and nothing produces a score.
+    //
+    // Read-only except for three writes: a criterion threshold, a human privacy verdict, and a
+    // manual snapshot capture. All of them are admin-gated by withReadiness below.
+
+    private org.werkpages.service.AnalyticsReadinessService analyticsReadiness;
+
+    /** Wired after construction, like the discovery service and the alias service. */
+    public AdminHandler withAnalyticsReadiness(
+            org.werkpages.service.AnalyticsReadinessService service) {
+        this.analyticsReadiness = service;
+        return this;
+    }
+
+    /** GET /api/admin/analytics-readiness */
+    public void handleAnalyticsReadinessOverview(RoutingContext ctx) {
+        withReadiness(ctx, adminId -> analyticsReadiness.overview());
+    }
+
+    /**
+     * GET /api/admin/analytics-readiness/dimension
+     *
+     * <p>The cohort kind is validated against the enum's closed list here, so an unknown one is a
+     * 400 rather than a silent fall back to a dimension the admin did not ask for and would have
+     * no way to notice. The same reasoning as the growth endpoint's range.
+     */
+    public void handleAnalyticsReadinessDimension(RoutingContext ctx) {
+        var dim = org.werkpages.repository.AnalyticsReadinessRepository.Dimension
+            .of(ctx.request().getParam("type"));
+        if (dim == null) {
+            bad(ctx, "Unknown dimension: use industry, company, country, role_family, "
+                   + "seniority or platform");
+            return;
+        }
+        int limit  = parseIntOr(ctx.queryParams().get("limit"), 50);
+        int offset = parseIntOr(ctx.queryParams().get("offset"), 0);
+        if (limit < 1 || limit > 500) { bad(ctx, "limit must be between 1 and 500"); return; }
+        if (offset < 0)               { bad(ctx, "offset must not be negative");     return; }
+        withReadiness(ctx, adminId -> analyticsReadiness.dimension(dim, limit, offset));
+    }
+
+    /** GET /api/admin/analytics-readiness/maturity */
+    public void handleAnalyticsReadinessMaturity(RoutingContext ctx) {
+        var dim = org.werkpages.repository.AnalyticsReadinessRepository.Dimension
+            .of(ctx.request().getParam("type"));
+        String key = ctx.request().getParam("key");
+        if (dim == null)                 { bad(ctx, "Unknown dimension");            return; }
+        if (key == null || key.isBlank()) { bad(ctx, "A cohort key is required");    return; }
+        withReadiness(ctx, adminId -> analyticsReadiness.maturity(dim, key));
+    }
+
+    /** GET /api/admin/analytics-readiness/history */
+    public void handleAnalyticsReadinessHistory(RoutingContext ctx) {
+        var dim = org.werkpages.repository.AnalyticsReadinessRepository.Dimension
+            .of(ctx.request().getParam("type"));
+        String key = ctx.request().getParam("key");
+        if (dim == null)                  { bad(ctx, "Unknown dimension");         return; }
+        if (key == null || key.isBlank()) { bad(ctx, "A cohort key is required");  return; }
+        int window = parseIntOr(ctx.queryParams().get("window"), 0);
+        if (window < 0) { bad(ctx, "window must not be negative"); return; }
+        withReadiness(ctx, adminId -> analyticsReadiness.history(dim, key, window));
+    }
+
+    /** GET /api/admin/analytics-readiness/benchmark */
+    public void handleAnalyticsReadinessBenchmark(RoutingContext ctx) {
+        long companyId;
+        try {
+            companyId = Long.parseLong(String.valueOf(ctx.request().getParam("companyId")));
+        } catch (NumberFormatException notANumber) {
+            bad(ctx, "companyId must be a number");
+            return;
+        }
+        withReadiness(ctx, adminId -> analyticsReadiness.benchmark(companyId));
+    }
+
+    /** GET /api/admin/analytics-readiness/criteria */
+    public void handleAnalyticsReadinessCriteria(RoutingContext ctx) {
+        withReadiness(ctx, adminId -> analyticsReadiness.criteria());
+    }
+
+    /**
+     * PUT /api/admin/analytics-readiness/criteria
+     *
+     * <p>Threshold, allowance and enabled only. The metric and the comparison are deliberately not
+     * accepted: they decide which code path evaluates the criterion, and accepting them would turn
+     * a settings screen into a way to make a criterion measure something other than its label says.
+     */
+    public void handleAnalyticsReadinessUpdateCriterion(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        Long id = body.getLong("id");
+        if (id == null) { bad(ctx, "id is required"); return; }
+        java.math.BigDecimal threshold = body.getNumber("threshold") == null ? null
+            : new java.math.BigDecimal(body.getNumber("threshold").toString());
+        java.math.BigDecimal allowance = body.getNumber("absoluteAllowance") == null ? null
+            : new java.math.BigDecimal(body.getNumber("absoluteAllowance").toString());
+        Boolean enabled = body.getBoolean("enabled");
+        withReadiness(ctx, adminId ->
+            analyticsReadiness.updateCriterion(id, threshold, allowance, enabled));
+    }
+
+    /**
+     * PUT /api/admin/analytics-readiness/privacy
+     *
+     * <p>A human verdict, recorded against the admin who gave it. Nothing computes this value and
+     * no threshold implies it.
+     */
+    public void handleAnalyticsReadinessPrivacy(RoutingContext ctx) {
+        JsonObject body = bodyOrEmpty(ctx);
+        withReadiness(ctx, adminId -> analyticsReadiness.setPrivacyStatus(
+            body.getString("dimension"),
+            body.getString("key"),
+            body.getString("status"),
+            body.getString("note"),
+            adminId));
+    }
+
+    /**
+     * POST /api/admin/analytics-readiness/snapshot
+     *
+     * <p>The capture the daily sweep performs, on demand. Idempotent per date, so pressing it
+     * twice records one snapshot and reports the second as skipped rather than failing.
+     */
+    public void handleAnalyticsReadinessSnapshot(RoutingContext ctx) {
+        withReadiness(ctx, adminId -> analyticsReadiness.capture(null));
+    }
+
+    /**
+     * Admin gate and error mapping for the readiness surface.
+     *
+     * <p>The same shape as {@code withAliases}, and for the same reason: eight endpoints with
+     * eight copies of this is eight chances for one of them to answer 500 where the others answer
+     * 404.
+     */
+    private void withReadiness(RoutingContext ctx,
+                               java.util.function.Function<UUID, Future<JsonObject>> work) {
+        String auth0Id = ctx.get("auth0Id");
+        service.requireAdminPublic(auth0Id)
+            .compose(adminId -> {
+                if (analyticsReadiness == null) {
+                    return Future.failedFuture(new IllegalStateException("not_configured"));
+                }
+                return work.apply(adminId);
+            })
+            .onSuccess(json -> ok(ctx, json))
+            .onFailure(err -> {
+                if (err instanceof IllegalStateException
+                    && "not_configured".equals(err.getMessage())) {
+                    ctx.response().setStatusCode(503)
+                        .putHeader("Content-Type", "application/json")
+                        .end(new JsonObject()
+                            .put("error", "Analytics readiness is not configured")
+                            .encode());
+                    return;
+                }
+                ManagersHandler.handleError(ctx, err);
+            });
+    }
+
+    /** The request body, or an empty object where the endpoint's body is optional. */
+    private static JsonObject bodyOrEmpty(RoutingContext ctx) {
+        try {
+            JsonObject body = ctx.body() == null ? null : ctx.body().asJsonObject();
+            return body == null ? new JsonObject() : body;
+        } catch (RuntimeException notJson) {
+            return new JsonObject();
+        }
+    }
 
     private static void ok(RoutingContext ctx, JsonObject body) {
         ctx.response().setStatusCode(200).putHeader("Content-Type", "application/json").end(body.encode());

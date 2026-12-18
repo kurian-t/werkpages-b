@@ -79,7 +79,15 @@ class RoleNormalizationIntegrationTest {
           keeps those tests measuring what they were written to measure, and the catalogue tests
           below insert exactly the rows they need.
         */
-        await(pool.query("TRUNCATE job_titles").execute());
+        /*
+          NAMED, NOT CASCADED, since V138. job_title_aliases.canonical_id references
+          job_titles(id) and job_title_alias_applications.title_normalized references the alias,
+          so PostgreSQL refuses to truncate job_titles on its own. Listing the three is the same
+          operation CASCADE would perform, and it fails loudly if a later migration adds a fourth
+          table to the chain rather than silently emptying it.
+        */
+        await(pool.query(
+            "TRUNCATE job_titles, job_title_aliases, job_title_alias_applications").execute());
     }
 
     @AfterAll
@@ -631,8 +639,296 @@ class RoleNormalizationIntegrationTest {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
+    // V137: the misspellings that are not a guess
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * THE RULE V137 APPLIED, AND THE TWO WAYS IT COULD HAVE BEEN WRONG.
+     *
+     * <p>Reported from production on 2026-12-16: the title picker was offering "Manger". The
+     * cause was a {@code job_titles} row holding that spelling with {@code source = 'promoted'},
+     * so the picker offered it everywhere AND V120's house-spelling trigger wrote it back on
+     * every insert.
+     *
+     * <h2>Why these tests exist and the obvious one does not</h2>
+     *
+     * <p>There is no test here that watches V137 repair data, and there cannot be. The bad row
+     * was promoted through the admin API in production, so no test database has ever held it, and
+     * every migration test builds a database from scratch. Asserting that a fresh database has no
+     * "Manger" would pass identically before and after the fix and prove nothing.
+     *
+     * <p>What is worth locking down is the RULE, because it carries two traps that a plausible
+     * implementation falls into:
+     *
+     * <ul>
+     *   <li>"Ressources" is correct French. A word-level rewrite of it corrupts
+     *       "Directeur des Ressources Humaines", which is the same trap V120's comma rule hit
+     *       when it turned "Directeur, Mécanique" into nonsense.</li>
+     *   <li>An unbounded "Manger" fires inside longer words.</li>
+     * </ul>
+     */
+    @Nested
+    class RepairingMisspelledTitles {
+
+        @Test
+        void correctsTheMisspellingWhereverItSitsInTheTitle() throws Exception {
+            assertEquals("Manager",                     repair("Manger"));
+            assertEquals("General Manager",             repair("General Manger"));
+            assertEquals("Assistant Nurse Manager",     repair("Assistant Nurse Manger"));
+            assertEquals("Waterpark Operations Manager", repair("Waterpark Operations Manger"));
+            assertEquals("Chief Licensing Officer & General Manager, Media",
+                         repair("Chief Licensing Officer & General Manger, Media"));
+        }
+
+        @Test
+        void keepsTheCaseItFound() throws Exception {
+            // Imposing a capital on a lowercase title would be a second, unasked-for edit.
+            assertEquals("general manager", repair("general manger"));
+        }
+
+        @Test
+        void doesNotFireInsideALongerWord() throws Exception {
+            /*
+              The word boundaries are the whole guard here. Without them this rewrites any word
+              that merely contains the letters, and a title is the last place to discover that.
+            */
+            assertEquals("Mangerial Associate", repair("Mangerial Associate"));
+            assertEquals("Boulangerie Lead",    repair("Boulangerie Lead"));
+        }
+
+        @Test
+        void leavesCorrectFrenchAlone() throws Exception {
+            /*
+              THE REASON "Ressources" IS AN EXACT-TITLE RULE RATHER THAN A WORD RULE.
+
+              "Human Ressources Director" is English with a French spelling and is plainly a
+              mistake. "Directeur des Ressources Humaines" is simply correct, and a word-level
+              rewrite cannot tell them apart.
+            */
+            assertEquals("Human Resources Director", repair("Human Ressources Director"));
+            assertEquals("Directeur des Ressources Humaines",
+                         repair("Directeur des Ressources Humaines"));
+            assertEquals("Responsable Ressources Humaines",
+                         repair("Responsable Ressources Humaines"));
+        }
+
+        @Test
+        void correctsTheOtherTwoNamedSpellings() throws Exception {
+            assertEquals("Software Engineer",     repair("Software Enginneer"));
+            assertEquals("Marketing Coordinator", repair("Marketings Coordinator"));
+        }
+
+        @Test
+        void leavesEverythingItWasNotToldAbout() throws Exception {
+            /*
+              V119's rule, which V137 deliberately did not relax: a title that needs a GUESS about
+              what somebody meant is left exactly as typed. Each of these came out of the same
+              production sweep that found "Manger" and each was left alone on purpose - a
+              truncation, two real variants, and a word that could be either of two jobs.
+            */
+            for (String untouched : new String[] {
+                "Chief Financial", "Chief Technical Officer", "Chief Human Resource Officer",
+                "Software Engineer Manager", "Manage", "Managerrrr", "HR",
+            }) {
+                assertEquals(untouched, repair(untouched), untouched + " is a judgement, not a spelling");
+            }
+        }
+
+        @Test
+        void passesNothingThroughUnharmed() throws Exception {
+            assertNull(repair(null));
+            assertEquals("", repair(""));
+            assertEquals("   ", repair("   "));
+        }
+
+        /**
+         * The catalogue must not hold a spelling the repair would correct.
+         *
+         * <p>Weak on a fresh database by construction, as the class comment explains: it cannot
+         * fail today. It is here because the catalogue is seeded by migration and promoted to at
+         * runtime, and a future seed adding a misspelling is exactly the failure this whole
+         * migration exists because of.
+         */
+        @Test
+        void theCuratedVocabularyHoldsNothingThisWouldCorrect() throws Exception {
+            Long bad = await(pool.query(
+                    "SELECT count(*) AS n FROM job_titles "
+                  + "WHERE repair_job_title_typos(title) <> title")
+                .execute()
+                .map(rs -> rs.iterator().next().getLong("n")));
+            assertEquals(0L, bad, "a misspelling in the curated vocabulary is offered to everybody");
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // The nearest known title, which is what the approval queue shows
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * What an admin is told about a title they are about to publish.
+     *
+     * <p>Approving a row puts its title into the used tier that {@code suggestTitles} ranks first,
+     * so the approval queue is where one person's spelling becomes everybody's vocabulary. Eleven
+     * profiles reached "Software Engineer Manager" that way while three held "Software Engineering
+     * Manager", and the picker then offered both spellings of one job.
+     *
+     * <p>The catalogue is truncated by {@link #cleanDb}, so every row these tests match against is
+     * one they inserted themselves. That is deliberate: it means the assertions are about the
+     * query, not about which of V116's 405 titles happens to be near the input.
+     */
+    @Nested
+    class SuggestingTheNearestKnownTitle {
+
+        @Test
+        void offersTheSpellingThisProductAlreadyUses() throws Exception {
+            insertManager("A", "Software Engineering Manager", "approved", null);
+            insertManager("B", "Software Engineering Manager", "approved", null);
+            insertManager("C", "Software Engineering Manager", "ghost",    null);
+
+            JsonObject out = await(service.nearestKnownTitles(
+                java.util.List.of("Software Engineer Manager")));
+
+            JsonObject hit = out.getJsonObject("Software Engineer Manager");
+            assertNotNull(hit, "the stored spelling had a near neighbour and was not offered it");
+            assertEquals("Software Engineering Manager", hit.getString("title"));
+            assertEquals(3, hit.getInteger("usageCount"));
+            assertFalse(hit.getBoolean("curated"), "three profiles hold it, so it is not catalogue-only");
+        }
+
+        @Test
+        void saysNothingAboutATitleTheProductAlreadyKnows() throws Exception {
+            insertManager("A", "Software Engineering Manager", "approved", null);
+
+            JsonObject out = await(service.nearestKnownTitles(
+                java.util.List.of("Software Engineering Manager")));
+
+            assertTrue(out.isEmpty(),
+                       "a spelling the product already uses IS the house spelling; there is "
+                     + "nothing to suggest and the card must render nothing");
+        }
+
+        @Test
+        void saysNothingWhenThereIsNothingNear() throws Exception {
+            insertManager("A", "Software Engineering Manager", "approved", null);
+
+            JsonObject out = await(service.nearestKnownTitles(java.util.List.of("Harbour Pilot")));
+
+            assertTrue(out.isEmpty(), "an unrelated title must not be pushed at the nearest string");
+        }
+
+        @Test
+        void offersACuratedTitleNobodyHasPickedYet() throws Exception {
+            /*
+              How a sector gets its own words before it has any rows. A nurse must be able to be
+              pointed at "Head Nurse" before any nurse has been added, which is the same reason
+              suggestTitles carries a catalogue tier at all.
+            */
+            await(pool.query(
+                "INSERT INTO job_titles(title, match_key, source) "
+              + "VALUES ('Head Nurse', normalize_role_title('Head Nurse'), 'curated')").execute());
+
+            JsonObject out = await(service.nearestKnownTitles(java.util.List.of("Head Nursse")));
+
+            JsonObject hit = out.getJsonObject("Head Nursse");
+            assertNotNull(hit, "the catalogue held the title it meant and was not offered");
+            assertEquals("Head Nurse", hit.getString("title"));
+            assertEquals(0, hit.getInteger("usageCount"));
+            assertTrue(hit.getBoolean("curated"));
+        }
+
+        @Test
+        void prefersASpellingPeopleUseOverACatalogueEntry() throws Exception {
+            /*
+              Both are equally near. The one real people wrote wins, because the point of the
+              suggestion is to land on what the picker will offer next.
+            */
+            await(pool.query(
+                "INSERT INTO job_titles(title, match_key, source) "
+              + "VALUES ('Operations Manager', normalize_role_title('Operations Manager'), "
+              + "'curated')").execute());
+            insertManager("A", "Operations Manager", "approved", null);
+
+            JsonObject out = await(service.nearestKnownTitles(java.util.List.of("Operatons Manager")));
+
+            JsonObject hit = out.getJsonObject("Operatons Manager");
+            assertNotNull(hit);
+            assertEquals("Operations Manager", hit.getString("title"));
+            assertEquals(1, hit.getInteger("usageCount"));
+            assertFalse(hit.getBoolean("curated"));
+        }
+
+        @Test
+        void drawsOnInterviewRolesAsWellAsManagers() throws Exception {
+            /*
+              One vocabulary, the same reason suggestTitles unions them: keeping the two halves of
+              the product apart would let them drift into different spellings of the same job.
+            */
+            long companyId = insertCompanyRow("Nearest Co", "nearest-co-" + UUID.randomUUID());
+            insertInterviewRole(companyId, "Quality Assurance Lead");
+
+            JsonObject out = await(service.nearestKnownTitles(
+                java.util.List.of("Qualty Assurance Lead")));
+
+            JsonObject hit = out.getJsonObject("Qualty Assurance Lead");
+            assertNotNull(hit, "an interview role is a known spelling too");
+            assertEquals("Quality Assurance Lead", hit.getString("title"));
+        }
+
+        @Test
+        void ignoresSeededAndUnpublishedProfiles() throws Exception {
+            /*
+              The same visibility rule suggestTitles applies. A pending row has not been judged and
+              a seeded one was never typed by anybody, so neither is a spelling to copy.
+            */
+            insertManager("A", "Software Engineering Manager", "pending_approval", null);
+            insertManager("B", "Software Engineering Manager", "approved", "seed_sem_1");
+
+            JsonObject out = await(service.nearestKnownTitles(
+                java.util.List.of("Software Engineer Manager")));
+
+            assertTrue(out.isEmpty(),
+                       "a pending or seeded title is not an established spelling and must not be "
+                     + "offered as one");
+        }
+
+        @Test
+        void asksNothingForAnEmptyOrTrivialPage() throws Exception {
+            assertTrue(await(service.nearestKnownTitles(java.util.List.of())).isEmpty());
+            assertTrue(await(service.nearestKnownTitles(java.util.List.of("", " ", "a"))).isEmpty());
+        }
+
+        @Test
+        void answersEveryTitleOnThePageInOneCall() throws Exception {
+            /*
+              ONE REQUEST FOR THE WHOLE QUEUE. The per-row shape is what made an admin page load
+              cost up to 59 requests against a budget of 200 a minute, and made production answer
+              "Too many requests" to everything on the page on 2026-12-06.
+            */
+            insertManager("A", "Software Engineering Manager", "approved", null);
+            insertManager("B", "Operations Manager", "approved", null);
+
+            JsonObject out = await(service.nearestKnownTitles(java.util.List.of(
+                "Software Engineer Manager", "Operatons Manager", "Harbour Pilot",
+                "Operations Manager")));
+
+            assertEquals("Software Engineering Manager",
+                         out.getJsonObject("Software Engineer Manager").getString("title"));
+            assertEquals("Operations Manager",
+                         out.getJsonObject("Operatons Manager").getString("title"));
+            assertNull(out.getJsonObject("Harbour Pilot"), "nothing is near it");
+            assertNull(out.getJsonObject("Operations Manager"), "it is already the house spelling");
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
     // Helpers
     // ══════════════════════════════════════════════════════════════════════════
+
+    private static String repair(String title) throws Exception {
+        return await(pool.preparedQuery("SELECT repair_job_title_typos($1) AS r")
+            .execute(Tuple.of(title))
+            .map(rs -> rs.iterator().next().getString("r")));
+    }
 
     private static String normalize(String title) throws Exception {
         return await(pool.preparedQuery("SELECT normalize_role_title($1) AS n")

@@ -420,6 +420,55 @@ public class MaintenanceSweep {
         return Future.succeededFuture(discovery == null ? null : discovery.observations());
     }
 
+    /**
+     * Wires in the daily Analytics Readiness capture. Chainable, like the rest.
+     *
+     * <p><b>WerkPages only.</b> It is the sole executor of shared scheduled jobs, so RMM never
+     * calls this: two processes capturing the same date would race on one primary key, and the
+     * loser would record a failed run for a date that in fact succeeded.
+     *
+     * <p>Null leaves the step out entirely, which is every test that does not wire it and any
+     * process that is not the migrator.
+     */
+    public MaintenanceSweep withAnalyticsReadiness(AnalyticsReadinessService service) {
+        this.analyticsReadiness = service;
+        return this;
+    }
+
+    private AnalyticsReadinessService analyticsReadiness;
+
+    /**
+     * One day's Analytics Readiness snapshot.
+     *
+     * <p>On the daily sweep rather than its own timer, for the reason every other step here is:
+     * a second timer is a second thing to forget. The capture is idempotent per date, so a deploy
+     * that restarts the process mid-morning does not produce a second set of rows.
+     *
+     * <p><b>Its failure is absorbed.</b> {@code Future.join} continues past a failed member
+     * anyway, and the step reports rather than throws, because an analytics snapshot is the least
+     * important thing this sweep does and must never be the reason a withdrawn rating fails to
+     * resurface. The run record carries the failure for anybody who wants it.
+     */
+    private Future<Void> captureAnalyticsSnapshot() {
+        if (analyticsReadiness == null) return Future.succeededFuture();
+        return analyticsReadiness.capture(null)
+            .onSuccess(result -> {
+                String outcome = result.getString("outcome");
+                if ("skipped".equals(outcome)) {
+                    System.out.println("\u2713 Analytics readiness snapshot already published for "
+                        + result.getString("date"));
+                } else {
+                    System.out.println("\u2713 Analytics readiness snapshot for "
+                        + result.getString("date") + ": "
+                        + result.getLong("rowsWritten") + " row(s)");
+                }
+            })
+            .onFailure(err -> System.err.println(
+                "\u26a0 Analytics readiness snapshot failed: " + err.getMessage()))
+            .otherwiseEmpty()
+            .mapEmpty();
+    }
+
     /** Wires in the interview restore. Chainable, like {@code withCompanyReviews}. */
     public MaintenanceSweep withInterviews(org.werkpages.repository.InterviewRepository repo) {
         this.interviewRepo = repo;
@@ -504,6 +553,12 @@ public class MaintenanceSweep {
                   Left out pending a decision rather than written and disabled.
                 */
                 releaseApprovedButUnaccepted(),
+                /*
+                  THE ANALYTICS READINESS SNAPSHOT. Last in the list and least important in it:
+                  everything above either restores somebody's contribution or keeps a published
+                  figure honest, and this records a business measurement. Wired only in WerkPages.
+                */
+                captureAnalyticsSnapshot(),
                 resolveBrands()))
             .mapEmpty();
     }

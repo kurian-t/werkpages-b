@@ -37,6 +37,23 @@ public class RoleService {
     /** Long enough to cover the real spellings, short enough to scan without scrolling. */
     private static final int SUGGESTION_LIMIT = 8;
 
+    /**
+     * How near a known title has to be before the approval queue mentions it.
+     *
+     * <p>Looser than it sounds, and deliberately: a suggestion an admin ignores costs a glance,
+     * while a spelling approved into the directory is copied by everybody who types that job
+     * afterwards. 0.4 is the picker's threshold and matches nearly anything; 0.5 keeps the
+     * obviously unrelated out without pretending the number means the suggestion is right.
+     *
+     * <p>It cannot mean that. The production sweep of 2026-12-16 scored "Chief Executive" against
+     * "Executive Chef" at 0.72. Nothing here applies a suggestion; it is shown, with its score, and
+     * an admin decides.
+     */
+    private static final double NEAREST_TITLE_MIN_SCORE = 0.5;
+
+    /** One admin page of the approval queue, which is the only caller. */
+    private static final int MAX_NEAREST_TITLES = 200;
+
     private final RoleAliasRepository roleAliasRepo;
 
     public RoleService(RoleAliasRepository roleAliasRepo) {
@@ -148,6 +165,49 @@ public class RoleService {
                     */
                     .put("acronym",      row.getString("acronym"))
                     .put("usageCount",   row.getLong("usage_count").intValue()));
+            }
+            return out;
+        });
+    }
+
+    /**
+     * For each stored title given, the nearest title this product already knows, keyed by the
+     * stored title exactly as it was passed in.
+     *
+     * <p>Built for the approval queue, which is where a new spelling stops being one person's
+     * typing and becomes the vocabulary: approving a submission publishes its title into the used
+     * tier that {@link #suggestTitles} ranks first, and the next contributor copies it.
+     *
+     * <p>A title the product already knows gets no entry, and nor does one with nothing near it,
+     * so the common case is an empty object. The queue renders nothing where there is nothing to
+     * say rather than a row reading "no suggestion".
+     */
+    public Future<JsonObject> nearestKnownTitles(List<String> titles) {
+        if (titles == null || titles.isEmpty()) {
+            return Future.succeededFuture(new JsonObject());
+        }
+        List<String> wanted = titles.stream()
+            .filter(t -> t != null && t.trim().length() >= MIN_SUGGEST_CHARS)
+            .distinct()
+            .limit(MAX_NEAREST_TITLES)
+            .toList();
+        if (wanted.isEmpty()) {
+            return Future.succeededFuture(new JsonObject());
+        }
+        return roleAliasRepo.findNearestKnownTitles(wanted, NEAREST_TITLE_MIN_SCORE).map(rows -> {
+            JsonObject out = new JsonObject();
+            for (Row row : rows) {
+                out.put(row.getString("stored_title"), new JsonObject()
+                    .put("title",      row.getString("suggested_title"))
+                    /*
+                      How many profiles and interview records already use the suggested spelling.
+                      Zero means it is a curated entry nobody has picked yet, which is still worth
+                      offering - that is how a sector gets its own words before it has any rows.
+                    */
+                    .put("usageCount", row.getLong("usage_count").intValue())
+                    .put("curated",    row.getInteger("tier") == 1)
+                    /* Rounded for display; the admin reads "how near", not a float. */
+                    .put("score",      Math.round(row.getFloat("score") * 100) / 100.0));
             }
             return out;
         });
