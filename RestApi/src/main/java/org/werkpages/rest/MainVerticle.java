@@ -477,7 +477,12 @@ public class MainVerticle extends AbstractVerticle {
                             // The daily Analytics Readiness capture. WerkPages only: it is the
                             // sole executor of shared scheduled jobs, and two processes capturing
                             // the same date would race on one primary key.
-                            .withAnalyticsReadiness(analyticsReadinessService);
+                            .withAnalyticsReadiness(analyticsReadinessService)
+                            // The nightly job-title classification. WerkPages only, for the same
+                            // reason: one executor of shared scheduled work. role_aliases is a
+                            // shared table and two processes classifying it would upsert the same
+                            // rows against each other to no purpose.
+                            .withRoleClassification(roleService);
                         /*
                           TWO TIMERS, deliberately. The daily one is housekeeping over expiries
                           and retention; the five-minute one is the manager review queue, which
@@ -819,6 +824,7 @@ public class MainVerticle extends AbstractVerticle {
                         routerFactory.addHandlerByOperationId("adminEditManager",          adminHandler::handleAdminEditManager);
                         routerFactory.addHandlerByOperationId("adminDeleteManager",       adminHandler::handleDeleteManager);
                         routerFactory.addHandlerByOperationId("mergeManagers",            adminHandler::handleMergeManagers);
+                        routerFactory.addHandlerByOperationId("previewManagerMerge",      adminHandler::handlePreviewManagerMerge);
                         routerFactory.addHandlerByOperationId("adminListCompanies",       adminHandler::handleListCompanies);
                         routerFactory.addHandlerByOperationId("adminPendingCompanies",   adminHandler::handlePendingCompanies);
                         routerFactory.addHandlerByOperationId("adminDecidePendingCompany", adminHandler::handleDecidePendingCompany);

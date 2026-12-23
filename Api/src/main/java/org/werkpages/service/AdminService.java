@@ -567,6 +567,10 @@ public class AdminService {
                             .put("id",             h.getLong("id"))
                             .put("name",           h.getString("name"))
                             .put("company",        h.getString("company"))
+                            /* The role, so the dialog can show both and the admin can compare
+                               them. looksLike has always carried it; heldBy did not, and heldBy
+                               is the one shown when the name is actually taken. */
+                            .put("title",          h.getString("title"))
                             .put("slug",           h.getString("slug"))
                             .put("approvalStatus", h.getString("approval_status"))
                             .put("reviewsCount",   h.getInteger("reviews_count")));
@@ -1735,6 +1739,13 @@ public class AdminService {
     }
 
     public Future<JsonObject> mergeManagers(String auth0Id, long keepId, long mergeId) {
+        return mergeManagers(auth0Id, keepId, mergeId, java.util.List.<
+            ManagerMergeService.RoleArrangement>of());
+    }
+
+    /** The merge, with the roles placed where an admin put them. See RoleArrangement. */
+    public Future<JsonObject> mergeManagers(String auth0Id, long keepId, long mergeId,
+            java.util.List<ManagerMergeService.RoleArrangement> arrangement) {
         if (keepId == mergeId) return Future.failedFuture(ServiceException.badRequest("Cannot merge a manager into itself"));
         return requireAdmin(auth0Id)
             .compose(adminId -> managerRepo.countExistingById(new Long[]{keepId, mergeId})
@@ -1756,7 +1767,7 @@ public class AdminService {
                                 "That duplicate has already been merged."));
                         return Future.succeededFuture();
                     })
-                    .compose(v -> doMerge(keepId, mergeId, adminId));
+                    .compose(v -> doMerge(keepId, mergeId, adminId, arrangement));
             })
             /*
               No separate recalculation step any more. It used to run here, after the merge
@@ -1799,15 +1810,114 @@ public class AdminService {
      * both managers' aggregates - all inside the transaction.
      */
     private Future<JsonObject> doMerge(long keepId, long mergeId, UUID adminId) {
+        return doMerge(keepId, mergeId, adminId, java.util.List.of());
+    }
+
+    private Future<JsonObject> doMerge(long keepId, long mergeId, UUID adminId,
+                                       java.util.List<ManagerMergeService.RoleArrangement> roles) {
         if (mergeService == null) {
             return Future.failedFuture(ServiceException.conflict(
                 "Merging is unavailable because this service was built without a database client."));
         }
-        return mergeService.mergeManagers(keepId, mergeId, adminId)
+        return mergeService.mergeManagers(keepId, mergeId, adminId, roles)
             .recover(err -> Future.failedFuture(
                 err instanceof IllegalStateException || err instanceof IllegalArgumentException
                     ? ServiceException.conflict(err.getMessage())
                     : err));
+    }
+
+    /**
+     * WHAT THE MERGE WILL DO TO THE ROLES, so an admin can arrange them before it happens.
+     *
+     * <p>Admin-gated like the merge itself, and for the same reason: it runs the merge to find out
+     * (see {@link ManagerMergeService#previewMerge}), so it takes the same locks and refuses for
+     * the same reasons. The identity checks are the merge's own, repeated here, because a preview
+     * of an impossible merge is a worse answer than the refusal.
+     */
+    public Future<JsonArray> previewManagerMerge(String auth0Id, long keepId, long mergeId) {
+        if (keepId == mergeId) {
+            return Future.failedFuture(ServiceException.badRequest(
+                "Cannot merge a manager into itself"));
+        }
+        return requireAdmin(auth0Id).compose(adminId -> {
+            if (mergeService == null) {
+                return Future.failedFuture(ServiceException.conflict(
+                    "Merging is unavailable because this service was built without a database "
+                    + "client."));
+            }
+            return managerRepo.countExistingById(new Long[]{keepId, mergeId}).compose(count -> {
+                if (count < 2) {
+                    return Future.failedFuture(ServiceException.notFound(
+                        "One or both managers not found"));
+                }
+                return mergeService.previewMerge(keepId, mergeId, adminId)
+                    .recover(err -> Future.failedFuture(
+                        err instanceof IllegalStateException
+                            || err instanceof IllegalArgumentException
+                            ? ServiceException.conflict(err.getMessage())
+                            : err));
+            });
+        });
+    }
+
+    /**
+     * The merge, with the arrangement the admin confirmed.
+     *
+     * <p>Reads the arrangement out of the request body and refuses a malformed one rather than
+     * dropping it: an arrangement that is silently ignored looks exactly like one that was applied,
+     * and the whole reason this exists is that roles appeared to have been thrown away.
+     */
+    public Future<JsonObject> mergeManagers(String auth0Id, long keepId, long mergeId,
+                                            JsonArray roles) {
+        java.util.List<ManagerMergeService.RoleArrangement> arrangement;
+        try {
+            arrangement = readArrangement(roles);
+        } catch (IllegalArgumentException e) {
+            return Future.failedFuture(ServiceException.badRequest(e.getMessage()));
+        }
+        return mergeManagers(auth0Id, keepId, mergeId, arrangement);
+    }
+
+    /**
+     * Turns the request body's roles into the arrangement.
+     *
+     * <p>{@code companyId} and {@code title} are required because together they ARE the role; an
+     * entry missing either addresses nothing, and accepting it would write an arrangement that
+     * quietly skipped a row. Dates are optional and a blank string reads as absent, because an
+     * untouched date input submits one.
+     */
+    private static java.util.List<ManagerMergeService.RoleArrangement> readArrangement(
+            JsonArray roles) {
+        java.util.List<ManagerMergeService.RoleArrangement> out = new java.util.ArrayList<>();
+        if (roles == null) return out;
+        for (int i = 0; i < roles.size(); i++) {
+            JsonObject r = roles.getJsonObject(i);
+            if (r == null) throw new IllegalArgumentException("Role " + (i + 1) + " is empty.");
+            Long companyId = r.getLong("companyId");
+            String title   = r.getString("title");
+            if (companyId == null || title == null || title.isBlank()) {
+                throw new IllegalArgumentException(
+                    "Role " + (i + 1) + " must name both an employer and a title.");
+            }
+            out.add(new ManagerMergeService.RoleArrangement(
+                companyId, title,
+                r.getInteger("order", i + 1),
+                parseDay(r.getString("startDate"), "start date", i),
+                parseDay(r.getString("endDate"),   "end date",   i),
+                r.getString("standing")));
+        }
+        return out;
+    }
+
+    private static java.time.LocalDate parseDay(String value, String what, int index) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return java.time.LocalDate.parse(value.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new IllegalArgumentException(
+                "Role " + (index + 1) + " has a " + what + " that is not a date: \"" + value
+                + "\". Use YYYY-MM-DD.");
+        }
     }
 
     // ── Company admin operations ──────────────────────────────────────────────

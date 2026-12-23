@@ -403,6 +403,198 @@ class AnalyticsReadinessIntegrationTest {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
+    // How a cohort names itself
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * A COMPANY COHORT CARRIES THE EMPLOYER'S NAME, not only its row id.
+     *
+     * <p><b>What somebody saw.</b> The Companies view of the readiness dashboard listed employers
+     * as 412, 97, 1180.
+     *
+     * <p><b>What was really happening.</b> A company cohort has to be GROUPED by
+     * {@code company_id}: the benchmark takes an id, the privacy verdict is recorded against an id,
+     * and two employers can share a name across a merge. So the cohort's key was a row id, and the
+     * key was the only thing the dashboard had to print.
+     *
+     * <p><b>What the fix does.</b> The query selects the name beside the key. The key is unchanged,
+     * so every id-keyed thing still works.
+     */
+    @Nested
+    class CohortLabels {
+
+        @Test
+        void aCompanyCohortCarriesTheEmployersName() throws Exception {
+            long company = givenCompany("Globex", "Technology");
+            long boss    = givenManager("Ada", company);
+            givenRating(boss, company, 4.0, givenUser("a@x.test"));
+
+            Row row = await(repo.cohorts(Dimension.COMPANY)).get(0);
+            assertEquals(String.valueOf(company), row.getString("dimension_key"),
+                "the key stays the id: the benchmark and the privacy verdict are recorded "
+                + "against it");
+            assertEquals("Globex", row.getString("dimension_label"),
+                "and the name comes back beside it, because a column of row ids is unreadable");
+        }
+
+        @Test
+        void theServiceSendsTheNameAsTheLabel() throws Exception {
+            long company = givenCompany("Globex", "Technology");
+            long boss    = givenManager("Ada", company);
+            givenRating(boss, company, 4.0, givenUser("a@x.test"));
+
+            JsonObject payload = await(service.dimension(Dimension.COMPANY, 50, 0));
+            JsonObject cohort  = payload.getJsonArray("cohorts").getJsonObject(0);
+            assertEquals(String.valueOf(company), cohort.getString("key"));
+            assertEquals("Globex", cohort.getString("label"),
+                "asserted through the SERVICE, not the repository: the dashboard reads this "
+                + "payload, and a column the query produces but the payload drops is the same "
+                + "bug from the reader's seat");
+        }
+
+        @Test
+        void everyOtherKindLabelsItselfWithItsOwnKey() throws Exception {
+            long company = givenCompany("Globex", "Technology");
+            long boss    = givenManager("Ada", company);
+            givenRating(boss, company, 4.0, givenUser("a@x.test"));
+
+            assertEquals("Technology",
+                await(repo.cohorts(Dimension.INDUSTRY)).get(0).getString("dimension_label"),
+                "an industry cohort is named after the thing it groups by, so the label is the "
+                + "key and nothing had to change");
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Two dimensions read together
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * THE INTERSECTION. "How many genuine retail ratings are there in Canada."
+     *
+     * <p>One extra conjunct in the predicate the cohort query already applies, so every figure in
+     * a narrowed view comes out of the same expressions as the unnarrowed one. The last test here
+     * is the one that matters most: it asserts the parts ADD UP to the whole, which is what
+     * "no duplicate calculation" means in practice.
+     */
+    @Nested
+    class Intersections {
+
+        @Test
+        void narrowsIndustryCohortsToOneCountry() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            long tech   = givenCompany("Globex",   "Technology");
+            long inRetail = givenManager("Ada", retail);
+            long inTech   = givenManager("Bea", tech);
+            givenRatingInCountry(inRetail, retail, givenUser("a@x.test"), "Canada");
+            givenRatingInCountry(inRetail, retail, givenUser("b@x.test"), "United States");
+            givenRatingInCountry(inTech,   tech,   givenUser("c@x.test"), "Canada");
+
+            var canadaOnly = await(repo.cohorts(Dimension.INDUSTRY, 0,
+                new AnalyticsReadinessRepository.Filter(Dimension.COUNTRY, "Canada")));
+
+            assertEquals(2, canadaOnly.size(), "retail and technology both have a Canadian rating");
+            Row retailRow = canadaOnly.stream()
+                .filter(r -> "Retail".equals(r.getString("dimension_key"))).findFirst().orElseThrow();
+            assertEquals(1L, retailRow.getLong("eligible_ratings"),
+                "retail holds two ratings in all and one of them is Canadian. Reading two here "
+                + "would mean the filter never reached the aggregate");
+        }
+
+        @Test
+        void narrowsTheOtherWayRound() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            long boss   = givenManager("Ada", retail);
+            givenRatingInCountry(boss, retail, givenUser("a@x.test"), "Canada");
+            givenRatingInCountry(boss, retail, givenUser("b@x.test"), "United States");
+
+            var byCountry = await(repo.cohorts(Dimension.COUNTRY, 0,
+                new AnalyticsReadinessRepository.Filter(Dimension.INDUSTRY, "Retail")));
+            assertEquals(2, byCountry.size(), "retail's ratings split across two countries");
+            for (Row r : byCountry) {
+                assertEquals(1L, r.getLong("eligible_ratings"), r.getString("dimension_key"));
+            }
+        }
+
+        @Test
+        void narrowsThePlatformToASingleFigure() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            long tech   = givenCompany("Globex",   "Technology");
+            givenRatingInCountry(givenManager("Ada", retail), retail, givenUser("a@x.test"), "Canada");
+            givenRatingInCountry(givenManager("Bea", tech),   tech,   givenUser("b@x.test"), "Canada");
+
+            var platform = await(repo.cohorts(Dimension.PLATFORM, 0,
+                new AnalyticsReadinessRepository.Filter(Dimension.INDUSTRY, "Retail")));
+            assertEquals(1, platform.size());
+            assertEquals(1L, platform.get(0).getLong("eligible_ratings"),
+                "the single figure for the intersection, which is the number somebody asks for "
+                + "before they ask for the breakdown");
+        }
+
+        @Test
+        void theNarrowedPartsAddUpToTheWhole() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            long boss   = givenManager("Ada", retail);
+            givenRatingInCountry(boss, retail, givenUser("a@x.test"), "Canada");
+            givenRatingInCountry(boss, retail, givenUser("b@x.test"), "Canada");
+            givenRatingInCountry(boss, retail, givenUser("c@x.test"), "United States");
+
+            long whole = await(repo.cohorts(Dimension.INDUSTRY)).stream()
+                .filter(r -> "Retail".equals(r.getString("dimension_key")))
+                .findFirst().orElseThrow().getLong("eligible_ratings");
+
+            long parts = 0;
+            for (Row country : await(repo.cohorts(Dimension.COUNTRY))) {
+                parts += await(repo.cohorts(Dimension.INDUSTRY, 0,
+                        new AnalyticsReadinessRepository.Filter(
+                            Dimension.COUNTRY, country.getString("dimension_key"))))
+                    .stream()
+                    .filter(r -> "Retail".equals(r.getString("dimension_key")))
+                    .mapToLong(r -> r.getLong("eligible_ratings"))
+                    .sum();
+            }
+
+            assertEquals(whole, parts,
+                "THE POINT OF REUSING ONE QUERY. The narrowed figures are the same measurement "
+                + "over fewer rows, so the intersections of a cohort sum back to it. A second "
+                + "calculation for the drill-down is exactly how two numbers on one page come to "
+                + "disagree and nobody can say which is right");
+        }
+
+        @Test
+        void aKeyNobodyHasMatchesNothingRatherThanEverything() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            givenRatingInCountry(givenManager("Ada", retail), retail, givenUser("a@x.test"), "Canada");
+
+            assertTrue(await(repo.cohorts(Dimension.INDUSTRY, 0,
+                    new AnalyticsReadinessRepository.Filter(Dimension.COUNTRY, "Atlantis"))).isEmpty(),
+                "an unmatched filter must not fall back to the unnarrowed figures, which would "
+                + "show a number that looks like the intersection and is not");
+        }
+
+        @Test
+        void aKeyCarryingAQuoteIsACohortThatMatchesNothing() throws Exception {
+            long retail = givenCompany("Shopmart", "Retail");
+            givenRatingInCountry(givenManager("Ada", retail), retail, givenUser("a@x.test"), "Canada");
+
+            // Binds as a parameter, so this is a country nobody is in, not a syntax error. A
+            // company name or a country string is whatever somebody typed, and one of them
+            // containing a quote must never reach the SQL text.
+            assertTrue(await(repo.cohorts(Dimension.INDUSTRY, 0,
+                    new AnalyticsReadinessRepository.Filter(
+                        Dimension.COUNTRY, "Canada' OR '1'='1"))).isEmpty());
+        }
+
+        @Test
+        void refusesToFilterByThePlatform() {
+            assertThrows(IllegalArgumentException.class,
+                () -> new AnalyticsReadinessRepository.Filter(Dimension.PLATFORM, "platform"),
+                "every rating is on the platform, so this narrows nothing and would only read as "
+                + "though it did");
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
     // Criteria
     // ══════════════════════════════════════════════════════════════════════════
 
@@ -1068,6 +1260,15 @@ class AnalyticsReadinessIntegrationTest {
                 VALUES ($1, $2, $3, 'manual')
                 ON CONFLICT (title_normalized) DO NOTHING
                 """).execute(Tuple.of(normalized, family, seniority)));
+    }
+
+    /** A rating whose contributor declared where they worked, which is the country cohort's key. */
+    private void givenRatingInCountry(long managerId, long companyId, UUID userId, String country)
+            throws Exception {
+        UUID id = givenRating(managerId, companyId, 4.0, userId, "live",
+                             "Role " + UUID.randomUUID());
+        await(pool.preparedQuery("UPDATE reviews SET declared_country = $2 WHERE id = $1")
+            .execute(Tuple.of(id, country)));
     }
 
     private UUID givenRating(long managerId, long companyId, double overall, UUID userId)

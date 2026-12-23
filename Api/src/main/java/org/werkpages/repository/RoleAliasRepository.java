@@ -24,23 +24,68 @@ public class RoleAliasRepository {
     }
 
     /**
-     * Distinct normalized titles in use by real managers that have no alias row yet.
+     * Distinct normalized titles with no alias row yet, from every place a title is read back.
      *
-     * <p>Seeded and soft-deleted managers are excluded: classifying titles that no visible manager
-     * holds spends effort on rows nobody will ever filter by.
+     * <h2>Three sources, because a manager's current title is not the only title in use</h2>
+     *
+     * <p>This asked {@code managers.title_normalized} alone, which is the title somebody holds
+     * TODAY. Two surfaces read a different one:
+     *
+     * <ul>
+     *   <li>{@code reviews.manager_title} - the job a rating was ABOUT, written by the contributor
+     *       at the time. It is what analytics groups a rating's family and seniority by.</li>
+     *   <li>{@code career_history.title} - a past or claimed employment, which outlives the
+     *       manager moving on and is what a rating attributed to a claim resolves to.</li>
+     * </ul>
+     *
+     * <p>A title appearing only there could never acquire a classification: the work list never
+     * named it, so no pass ever looked at it, so the family stayed null forever. That is why
+     * analytics reported job family and seniority coverage as <b>0%</b> while industry, which is
+     * classified on a different path, read normally. Widening the list is half the fix; the other
+     * half is that something has to RUN the pass - see {@code MaintenanceSweep}.
+     *
+     * <h2>What is still excluded</h2>
+     *
+     * <p>Seeded and unapproved managers, as before. Ratings that are not genuine employee
+     * feedback, by the same predicate every other count uses, so a platform example's invented
+     * title is not classified as though somebody held it. Career rows that are withdrawn or
+     * rejected.
+     *
+     * <p>And the fallback title: {@code managers.title} is NOT NULL, so a profile the discovery
+     * pipeline found with no title stated at all stores the literal word "Manager" and sets
+     * {@code title_is_fallback}. Classifying it would record a placeholder as part of the
+     * vocabulary people actually type. The flag lives on {@code managers} only, which is the one
+     * place a title has to exist whether or not anybody stated it; a career row simply has the
+     * title somebody gave.
      */
     public Future<List<String>> findUnclassifiedTitles(int limit) {
         return db.preparedQuery("""
-                SELECT DISTINCT m.title_normalized
-                FROM managers m
-                LEFT JOIN role_aliases ra ON ra.title_normalized = m.title_normalized
-                WHERE m.title_normalized IS NOT NULL
+                WITH wanted AS (
+                    SELECT m.title_normalized AS t
+                      FROM managers m
+                     WHERE m.title_normalized IS NOT NULL
+                       AND m.approval_status IN ('approved','ghost')
+                       AND NOT m.title_is_fallback
+                       AND (m.external_id IS NULL OR m.external_id NOT LIKE 'seed_%%')
+                    UNION
+                    SELECT normalize_role_title(r.manager_title)
+                      FROM reviews r
+                     WHERE r.manager_title IS NOT NULL
+                       AND %s
+                    UNION
+                    SELECT normalize_role_title(ch.title)
+                      FROM career_history ch
+                     WHERE ch.title IS NOT NULL
+                       AND ch.state IN ('proposed','accepted')
+                )
+                SELECT w.t AS title_normalized
+                FROM wanted w
+                LEFT JOIN role_aliases ra ON ra.title_normalized = w.t
+                WHERE w.t IS NOT NULL
                   AND ra.title_normalized IS NULL
-                  AND m.approval_status IN ('approved','ghost')
-                  AND (m.external_id IS NULL OR m.external_id NOT LIKE 'seed_%')
-                ORDER BY m.title_normalized
+                ORDER BY w.t
                 LIMIT $1
-                """)
+                """.formatted(ReviewSql.genuine("r")))
             .execute(Tuple.of(limit))
             .map(rows -> {
                 List<String> titles = new java.util.ArrayList<>();

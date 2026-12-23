@@ -105,16 +105,29 @@ public final class ManagerMergeService {
      *         a winner between two ratings looks exactly like a merge that lost one.
      */
     public Future<JsonObject> mergeManagers(long survivorId, long absorbedId, UUID adminId) {
+        return mergeManagers(survivorId, absorbedId, adminId, java.util.List.of());
+    }
+
+    /**
+     * The same merge, with the roles placed as an admin arranged them.
+     *
+     * <p>An empty arrangement is the behaviour above and the two are deliberately one method: a
+     * merge with an arrangement is not a different operation, it is this one told where the roles
+     * go. See {@link RoleArrangement}.
+     */
+    public Future<JsonObject> mergeManagers(long survivorId, long absorbedId, UUID adminId,
+                                            java.util.List<RoleArrangement> arrangement) {
         if (survivorId == absorbedId) {
             return Future.failedFuture(new IllegalArgumentException(
                 "A manager cannot be merged into itself"));
         }
         return withRetry(() -> db.withTransaction(conn ->
-            mergeManagersOnce(conn, survivorId, absorbedId, adminId)), 1);
+            mergeManagersOnce(conn, survivorId, absorbedId, adminId, arrangement)), 1);
     }
 
     private Future<JsonObject> mergeManagersOnce(SqlConnection conn, long survivor, long absorbed,
-                                                 UUID adminId) {
+                                                 UUID adminId,
+                                                 java.util.List<RoleArrangement> arrangement) {
         Counts n = new Counts();
         return deferTheComposites(conn)
             // 2. managers, BOTH identities, ascending id, so two concurrent merges over an
@@ -198,6 +211,10 @@ public final class ManagerMergeService {
             .compose(v -> reconcileConflicts(conn, survivor, absorbed, adminId, n))
             .compose(v -> openDuplicateRatingTasks(conn, survivor, adminId, n))
             .compose(v -> resolveMergedEmployment(conn))
+            // 9a. THE ARRANGEMENT, if an admin gave one. After everything has moved, so the rows
+            //     it addresses are final; before the headline, so the headline follows what they
+            //     said rather than what the dates imply.
+            .compose(v -> applyArrangement(conn, survivor, arrangement, adminId, n))
             // 9b. THE HEADLINE FOLLOWS THE MOST RECENT EMPLOYMENT, now that both profiles'
             //     employments belong to the survivor.
             .compose(v -> adoptMostRecentRole(conn, survivor, n))
@@ -222,6 +239,414 @@ public final class ManagerMergeService {
                                           n.claimsMoved, n.claimsRedirected, n.ratingsMoved,
                                           n.ratingsHeld)))
             .map(v -> n.toJson());
+    }
+
+
+
+    // ── what the merge will produce, before it produces it ────────────────────
+
+    /**
+     * THE ROLES THE MERGED PROFILE WILL HAVE, without merging anything.
+     *
+     * <h2>Why this runs the real merge and throws the result away</h2>
+     *
+     * <p>The admin is asked to arrange the roles, so the list they arrange has to be the list they
+     * will get. Several of those roles do not exist yet and cannot be read: a headline employment
+     * becomes a row only when {@link #materialiseHeadlineEmployments} writes it, an equivalent role
+     * is superseded and drops out only when {@link #planEquivalentRoles} and {@link #moveRoles}
+     * say so, and both decisions are made by rules with real subtlety in them - the narrowest
+     * defensible equivalence, the one-directional duplicate suppression, the employer that has to
+     * resolve or refuse.
+     *
+     * <p>Reimplementing those rules here to predict their outcome would be a second copy of the
+     * hardest logic in this file, and the two would drift. The preview would then show one thing
+     * and the merge do another, which is a worse failure than having no preview: an admin would
+     * have arranged roles against a list that was never going to exist.
+     *
+     * <p>So the merge RUNS, in a transaction that is then rolled back. The answer is exactly what
+     * will happen, by construction, because it is what happened.
+     *
+     * <h2>How the rollback is forced</h2>
+     *
+     * <p>{@code withTransaction} commits a succeeded future and rolls back a failed one, so the
+     * roles are carried out inside a deliberate failure and unwrapped by {@code recover}. That is
+     * the only control this API gives over the outcome, and the alternative - taking a connection
+     * and managing BEGIN and ROLLBACK by hand - loses the pool's guarantee that the connection is
+     * returned even when something throws.
+     *
+     * <p>Nothing escapes the rollback. Every statement in {@link #mergeManagersOnce} runs on this
+     * connection, including the merge event, the claim resolution log and the aggregate
+     * recalculation, so all of it disappears with the transaction. The two temp tables the merge
+     * builds, {@code role_plan} and {@code opp_plan}, are {@code ON COMMIT DROP} and are created
+     * inside this transaction, so the rollback removes them outright - which matters, because a
+     * temp table surviving on a pooled connection would make the NEXT merge on it fail with
+     * "relation already exists". Sequence values are consumed and not given back, which is the one
+     * trace a preview leaves, and an id nobody will ever use costs nothing. <b>Only {@code mergeManagersOnce} is called</b>, never the public entry point, so the
+     * retry wrapper does not turn one preview into three.
+     *
+     * <h2>What it does not do</h2>
+     *
+     * <p>It takes the same locks the merge takes, for as long as the merge takes, and it refuses
+     * for the same reasons - an employer that cannot be resolved refuses the preview exactly as it
+     * refuses the merge, which is the honest moment to find out.
+     *
+     * @return one entry per role the merged profile will show, in the order the trajectory would
+     *         draw them, each naming the employer and title that identify it, how many periods it
+     *         covers, what is known about its dates and standing, and which profile it came from
+     */
+    public Future<io.vertx.core.json.JsonArray> previewMerge(long survivorId, long absorbedId,
+                                                             UUID adminId) {
+        if (survivorId == absorbedId) {
+            return Future.failedFuture(new IllegalArgumentException(
+                "A manager cannot be merged into itself"));
+        }
+        return db.<io.vertx.core.json.JsonArray>withTransaction(conn ->
+                pairsOf(conn, absorbedId)
+                    .compose(fromAbsorbed -> pairsOf(conn, survivorId)
+                        .compose(fromSurvivor ->
+                            mergeManagersOnce(conn, survivorId, absorbedId, adminId,
+                                              java.util.List.of())
+                                .compose(v -> arrangeableRoles(conn, survivorId,
+                                                               fromSurvivor, fromAbsorbed))))
+                    .compose(roles -> Future.failedFuture(new PreviewOnly(roles))))
+            .recover(err -> err instanceof PreviewOnly p
+                ? Future.succeededFuture(p.roles)
+                : Future.failedFuture(err));
+    }
+
+    /**
+     * Carries a finished preview out through the rollback.
+     *
+     * <p>Not an error anybody handles: {@link #previewMerge} is the only thing that throws it and
+     * the only thing that catches it, one line apart. No stack trace, because it is control flow
+     * rather than a failure and filling one in on a hot admin path buys nothing.
+     */
+    private static final class PreviewOnly extends RuntimeException {
+        final transient io.vertx.core.json.JsonArray roles;
+        PreviewOnly(io.vertx.core.json.JsonArray roles) {
+            super(null, null, false, false);
+            this.roles = roles;
+        }
+    }
+
+    /**
+     * The (employer, normalised title) pairs a profile asserts, BEFORE anything moves.
+     *
+     * <p>Its recorded employments and the job on the manager record itself, which is the one the
+     * merge is about to materialise. Read for both sides so the preview can say where each role
+     * came from: after the merge they all belong to the survivor and that question can no longer
+     * be answered.
+     */
+    private Future<java.util.Set<String>> pairsOf(SqlConnection conn, long managerId) {
+        return conn.preparedQuery("""
+                SELECT ch.company_id::text || '|' || ch.title_key AS pair
+                  FROM career_history ch
+                 WHERE ch.manager_id = $1 AND ch.state IN ('proposed','accepted')
+                UNION
+                SELECT m.company_id::text || '|' || normalise_title(m.title) AS pair
+                  FROM managers m
+                 WHERE m.id = $1 AND m.company_id IS NOT NULL
+                   AND COALESCE(BTRIM(m.title), '') <> ''
+                """).execute(Tuple.of(managerId))
+            .map(rs -> {
+                java.util.Set<String> out = new java.util.HashSet<>();
+                for (Row r : rs) out.add(r.getString("pair"));
+                return out;
+            });
+    }
+
+    /**
+     * The survivor's live roles, grouped the way a trajectory tile groups them.
+     *
+     * <p>Grouped on {@code (company_id, title_key)} because that is the identity the arrangement
+     * sends back and the identity the segments query already draws a tile on, so what the admin
+     * arranges is one-to-one with what they will see.
+     *
+     * <p>Superseded rows are excluded. A superseded role is still that person's history and is
+     * still in the database - the merge never deletes one - but it is not a tile on the trajectory
+     * and there is nothing about it for an admin to place.
+     */
+    private Future<io.vertx.core.json.JsonArray> arrangeableRoles(
+            SqlConnection conn, long survivor,
+            java.util.Set<String> fromSurvivor, java.util.Set<String> fromAbsorbed) {
+        return conn.preparedQuery("""
+                SELECT ch.company_id                         AS company_id,
+                       MIN(ch.title)                         AS title,
+                       MIN(ch.company)                       AS company,
+                       ch.title_key                          AS title_key,
+                       count(*)::int                         AS periods,
+                       MIN(ch.start_day)::text               AS start_date,
+                       MAX(ch.end_day)::text                 AS end_date,
+                       BOOL_OR(ch.employment_status = 'ongoing') AS ongoing,
+                       BOOL_OR(ch.employment_status = 'ended')   AS ended,
+                       MIN(ch.display_order)                 AS display_order
+                  FROM career_history ch
+                 WHERE ch.manager_id = $1
+                   AND ch.state IN ('proposed','accepted')
+                 GROUP BY ch.company_id, ch.title_key
+                 /*
+                   THE ORDER THE TRAJECTORY WOULD DRAW, so the admin starts from what the profile
+                   actually shows and only changes what they mean to change. It mirrors
+                   compareCareerStages: a stated order wins, then the current job goes last, then
+                   dates ascending, and an undated job with nothing to say about it is oldest.
+                 */
+                 ORDER BY MIN(ch.display_order) ASC NULLS LAST,
+                          BOOL_OR(ch.employment_status = 'ongoing') ASC,
+                          MIN(ch.start_day) ASC NULLS FIRST,
+                          MIN(ch.title)
+                """).execute(Tuple.of(survivor))
+            .map(rs -> {
+                io.vertx.core.json.JsonArray out = new io.vertx.core.json.JsonArray();
+                int position = 1;
+                for (Row r : rs) {
+                    String pair = r.getLong("company_id") + "|" + r.getString("title_key");
+                    boolean absorbed = fromAbsorbed.contains(pair);
+                    boolean survivorSide = fromSurvivor.contains(pair);
+                    out.add(new JsonObject()
+                        .put("companyId",    r.getLong("company_id"))
+                        .put("company",      r.getString("company"))
+                        .put("title",        r.getString("title"))
+                        /* How many career_history rows this one tile is. More than one and a single
+                           pair of dates cannot be applied to it; see applyArrangement. */
+                        .put("periods",      r.getInteger("periods"))
+                        .put("startDate",    r.getString("start_date"))
+                        .put("endDate",      r.getString("end_date"))
+                        /*
+                          The standing as RECORDED, in the arrangement's own vocabulary, so the
+                          dialog can preselect it and an admin who changes nothing changes nothing.
+                        */
+                        .put("standing",     Boolean.TRUE.equals(r.getBoolean("ongoing"))
+                                                 ? RoleArrangement.CURRENT
+                                             : Boolean.TRUE.equals(r.getBoolean("ended"))
+                                                 ? RoleArrangement.PAST
+                                                 : RoleArrangement.UNKNOWN)
+                        .put("order",        position++)
+                        /*
+                          Which profile asserted it. "both" is the ordinary duplicate - one job
+                          recorded twice - and is worth saying, because an admin seeing one tile
+                          where they expected two has not lost anything.
+                        */
+                        .put("from",         absorbed && survivorSide ? "both"
+                                           : absorbed ? "absorbed" : "survivor"));
+                }
+                return out;
+            });
+    }
+
+    // ── the arrangement an admin confirms when they merge ─────────────────────
+
+    /**
+     * ONE ROLE, AS THE ADMIN PLACED IT.
+     *
+     * <h2>Why the merge asks at all</h2>
+     *
+     * <p>The jobs a merge brings together usually have no dates. A manager record asserts WHERE
+     * somebody works and never SINCE WHEN, so an employment materialised from one has nothing to
+     * order it by and nothing that says whether it is still held. The trajectory then fell back to
+     * its documented assumption - no date means older - and drew the job an admin had just approved
+     * as the person's OLDEST position, under a header still naming the employer they had left.
+     *
+     * <p>Reported twice as the merge discarding the new role. It was never discarded. It could not
+     * be placed, and the one party who knew where it belonged was never asked. So now they are.
+     *
+     * <h2>Identified by employer and title, not by row id</h2>
+     *
+     * <p>The preview is generated BEFORE the merge, and the roles it shows do not all exist yet:
+     * a headline employment becomes a {@code career_history} row only when
+     * {@link #materialiseHeadlineEmployments} writes it. There is therefore no id to send back for
+     * precisely the roles this feature exists to place. {@code (company_id, title_key)} is stable
+     * across the merge, survives materialisation and supersession, and is the same pair the
+     * segments query already groups a trajectory tile on.
+     *
+     * @param companyId the employer, which is never null: {@code career_history.company_id} is NOT
+     *                  NULL and the preview only ever emits roles that resolved to one
+     * @param title     the title as shown; matched through {@code normalise_title}, so the exact
+     *                  spelling the admin saw does not have to be echoed back byte for byte
+     * @param order     the position in the trajectory, ascending = oldest first, matching
+     *                  {@code compareCareerStages}
+     * @param startDate when they started, or null to leave whatever is recorded alone
+     * @param endDate   when they left, or null to leave whatever is recorded alone
+     * @param standing  {@code current}, {@code past}, or {@code unknown}. At most one entry may be
+     *                  current, and that one becomes the profile's headline.
+     *                  <p><b>{@code unknown} writes nothing at all</b>, and the third value is
+     *                  there so that it can. With a boolean, every role an admin did not mark
+     *                  current would be recorded as ENDED, which asserts the person holds no job
+     *                  anywhere - a statement nobody made by declining to pick one. An admin who
+     *                  does not know leaves the employment question exactly as they found it.
+     */
+    public record RoleArrangement(long companyId, String title, int order,
+                                  java.time.LocalDate startDate, java.time.LocalDate endDate,
+                                  String standing) {
+
+        public static final String CURRENT = "current";
+        public static final String PAST    = "past";
+        public static final String UNKNOWN = "unknown";
+
+        public RoleArrangement {
+            standing = standing == null ? UNKNOWN : standing;
+            if (!standing.equals(CURRENT) && !standing.equals(PAST) && !standing.equals(UNKNOWN)) {
+                throw new IllegalArgumentException(
+                    "A role is current, past or unknown, not \"" + standing + "\".");
+            }
+        }
+
+        public boolean isCurrent() { return CURRENT.equals(standing); }
+        /** Whether this entry has anything to say about the employment question. */
+        public boolean statesStanding() { return !UNKNOWN.equals(standing); }
+    }
+
+    /**
+     * Writes the arrangement onto the survivor's roles.
+     *
+     * <h2>Where it runs, and why there</h2>
+     *
+     * <p>After every move and supersession, so the rows it addresses are final and all belong to
+     * the survivor; before {@link #adoptMostRecentRole}, so the headline follows what the admin
+     * said rather than what the dates imply.
+     *
+     * <h2>What it writes, and what it refuses to write</h2>
+     *
+     * <ul>
+     *   <li><b>display_order</b> always, because placing the roles is the whole point;</li>
+     *   <li><b>the dates</b> only where given. A null date leaves the recorded one alone rather
+     *       than clearing it: the dialog sends back every role whether or not the admin touched
+     *       its dates, and treating "not filled in" as "delete what is there" would quietly strip
+     *       dates a contributor supplied;</li>
+     *   <li><b>the employment status</b>, which is the current/past answer. {@code current} writes
+     *       {@code ongoing}; past writes {@code ended}. Both are grounded, because
+     *       {@code employment_status_is_grounded} requires a basis, an as-of and a resolved-at for
+     *       anything that is not unknown or disputed, and it is a CHECK, so it fires on this very
+     *       UPDATE.</li>
+     * </ul>
+     *
+     * <p>The basis for a past role is {@code end_date} where the admin gave one and
+     * {@code moderator} where they did not, which is the honest distinction: one is grounded in a
+     * stated date, the other in a person's decision today. {@code status_claim_id} is cleared on
+     * both, because {@code employment_status_claim_basis_pairs} makes naming a claim exclusive to
+     * {@code contributor_claim} - a role whose status was grounded in a contributor's claim and is
+     * now being decided by a moderator must stop pointing at that claim or the CHECK refuses the
+     * row. {@code status_resolved_by} carries the admin, which is what the status event log reads
+     * off the row; writing it from the application instead would make the log skippable.
+     *
+     * <h2>Why a group of several rows refuses a date</h2>
+     *
+     * <p>One (employer, title) pair can be several {@code career_history} rows: somebody can leave
+     * an employer and return to the same title years later, and
+     * {@code career_unique_known_employment} permits exactly that, being UNIQUE on
+     * {@code (manager_id, company_id, title_key, start_day)}. Writing one start date across such a
+     * group would give two live periods the same start day and the index would refuse it - after
+     * the merge had already moved everything, inside the same transaction, as a constraint
+     * violation naming an index instead of a problem.
+     *
+     * <p>So it is refused up front, naming the role and saying what to do. The whole transaction
+     * rolls back, which is why this can be strict: nothing is half applied. The preview reports how
+     * many rows each entry covers, so the dialog can disable those date fields rather than let
+     * somebody fill in a form that is going to be rejected.
+     */
+    private Future<Void> applyArrangement(SqlConnection conn, long survivor,
+                                          java.util.List<RoleArrangement> arrangement,
+                                          UUID adminId, Counts n) {
+        if (arrangement == null || arrangement.isEmpty()) return Future.succeededFuture();
+
+        long currents = arrangement.stream().filter(RoleArrangement::isCurrent).count();
+        if (currents > 1) {
+            return Future.failedFuture(new IllegalArgumentException(
+                "Only one role can be the current one, and " + currents + " were marked current."));
+        }
+
+        Future<Void> chain = Future.succeededFuture();
+        for (RoleArrangement r : arrangement) {
+            chain = chain.compose(v -> applyOneRole(conn, survivor, r, adminId, n));
+        }
+        return chain;
+    }
+
+    private Future<Void> applyOneRole(SqlConnection conn, long survivor, RoleArrangement r,
+                                      UUID adminId, Counts n) {
+        boolean datesGiven = r.startDate() != null || r.endDate() != null;
+        return conn.preparedQuery("""
+                SELECT count(*)::int AS c FROM career_history
+                 WHERE manager_id = $1 AND company_id = $2
+                   AND title_key = normalise_title($3)
+                   AND state IN ('proposed','accepted')
+                """).execute(Tuple.of(survivor, r.companyId(), r.title()))
+            .compose(rs -> {
+                int covered = rs.iterator().next().getInteger("c");
+                if (covered == 0) {
+                    /*
+                      NOT AN ERROR, and that is deliberate. The preview is generated before the
+                      merge and the merge can legitimately end with fewer roles than it showed: an
+                      equivalent role is superseded, and a superseded row is excluded here on
+                      purpose because it is no longer part of the person's live trajectory. An
+                      entry with nothing left to address has already been honoured by the merge
+                      doing what it does.
+                    */
+                    return Future.succeededFuture();
+                }
+                if (covered > 1 && datesGiven) {
+                    return Future.failedFuture(new IllegalArgumentException(
+                        "\"" + r.title() + "\" is recorded as " + covered + " separate periods at "
+                        + "this employer, so a single pair of dates cannot be applied to it. Merge "
+                        + "without dates for that role and edit the periods individually on the "
+                        + "profile."));
+                }
+                return writeOneRole(conn, survivor, r, adminId, n);
+            });
+    }
+
+    private Future<Void> writeOneRole(SqlConnection conn, long survivor, RoleArrangement r,
+                                      UUID adminId, Counts n) {
+        /*
+          The status triple, decided here rather than in SQL so the three columns cannot drift
+          apart into a combination employment_status_is_grounded refuses.
+        */
+        boolean writeStatus = r.statesStanding();
+        String status = r.isCurrent() ? "ongoing" : "ended";
+        String basis  = r.isCurrent() ? "moderator"
+                      : (r.endDate() != null ? "end_date" : "moderator");
+        // THE DATE THE EVIDENCE SPEAKS TO, not when it was recorded, per the column's own comment.
+        java.time.OffsetDateTime asOf = (!r.isCurrent() && r.endDate() != null)
+            ? r.endDate().atStartOfDay().atOffset(java.time.ZoneOffset.UTC)
+            : java.time.OffsetDateTime.now();
+
+        return conn.preparedQuery("""
+                UPDATE career_history
+                   SET display_order = $4,
+                       start_date = COALESCE($5::timestamptz, start_date),
+                       end_date   = COALESCE($6::timestamptz, end_date),
+                       /*
+                         period_known follows the dates rather than being sent separately, because
+                         career_period_known_has_a_date ties the two together and two writers for
+                         one invariant is how they come apart.
+                       */
+                       period_known = COALESCE($5::timestamptz, start_date) IS NOT NULL,
+                       /*
+                         ALL SIX MOVE TOGETHER OR NONE DO. $11 is false for an 'unknown' standing,
+                         and then every status column keeps the value it already had: an admin who
+                         did not say is not recorded as having said "ended". Written as CASE rather
+                         than as a second statement so there is one definition of the row's status
+                         shape and employment_status_is_grounded can only ever see a complete one.
+                       */
+                       employment_status  = CASE WHEN $11 THEN $7 ELSE employment_status END,
+                       status_basis       = CASE WHEN $11 THEN $8 ELSE status_basis END,
+                       status_as_of       = CASE WHEN $11 THEN $9 ELSE status_as_of END,
+                       status_resolved_at = CASE WHEN $11 THEN now() ELSE status_resolved_at END,
+                       status_resolved_by = CASE WHEN $11 THEN $10 ELSE status_resolved_by END,
+                       -- Exclusive to contributor_claim; see employment_status_claim_basis_pairs.
+                       status_claim_id    = CASE WHEN $11 THEN NULL ELSE status_claim_id END,
+                       updated_at = now()
+                 WHERE manager_id = $1 AND company_id = $2
+                   AND title_key = normalise_title($3)
+                   AND state IN ('proposed','accepted')
+                """)
+            .execute(Tuple.of(survivor, r.companyId(), r.title(), r.order())
+                .addValue(r.startDate() == null ? null
+                          : r.startDate().atStartOfDay().atOffset(java.time.ZoneOffset.UTC))
+                .addValue(r.endDate() == null ? null
+                          : r.endDate().atStartOfDay().atOffset(java.time.ZoneOffset.UTC))
+                .addValue(status).addValue(basis).addValue(asOf).addValue(adminId)
+                .addValue(writeStatus))
+            .map(updated -> { n.rolesArranged += updated.rowCount(); return null; });
     }
 
     /**
@@ -263,15 +688,54 @@ public final class ManagerMergeService {
                        company          = r.company,
                        company_id       = r.company_id,
                        company_logo_url = COALESCE(r.logo_url, m.company_logo_url),
+                       /*
+                         AND WHERE THAT JOB IS, because the header names a place as well as an
+                         employer and it was left pointing at the old one.
+
+                         A profile that moved to a new employer went on showing the country, state
+                         and city of the job it had left, which on a cross-border move is simply
+                         the wrong country on the page. The role carries its own declared location
+                         (V109) and that is the location of the job now being named above it.
+
+                         COALESCE so a role that declares nothing never BLANKS a location the
+                         manager already had: an unstated location is not a statement that there
+                         is none, and clearing it would drop the row out of country filtering
+                         altogether. Only a stated one moves anything.
+                       */
+                       country = COALESCE(r.declared_country, m.country),
+                       state   = COALESCE(r.declared_state,   m.state),
+                       city    = COALESCE(r.declared_city,    m.city),
                        updated_at       = now()
                   FROM (
-                        SELECT ch.title, ch.company, ch.company_id, c.logo_url
+                        SELECT ch.title, ch.company, ch.company_id, c.logo_url,
+                               ch.declared_country, ch.declared_state, ch.declared_city
                           FROM career_history ch
                           LEFT JOIN companies c ON c.id = ch.company_id
                          WHERE ch.manager_id = $1
-                           AND ch.period_known
                            AND ch.state IN ('proposed','accepted')
-                         ORDER BY ch.start_day DESC,
+                           /*
+                             A PERIOD, OR A STATEMENT THAT IT IS ONGOING. Either is evidence; a
+                             row carrying neither is not.
+
+                             This read `AND ch.period_known` alone, and that is what kept an
+                             approved job change off the top of the profile. An employment
+                             materialised from a manager record never has dates - a headline says
+                             where somebody works, never since when - so the one job an admin had
+                             just accepted was the one job that could not be named here, and the
+                             headline went on naming the employer they had left.
+
+                             'ongoing' is a stronger answer about the present than any start date,
+                             which is why it is ordered first below rather than merely admitted.
+                           */
+                           AND (ch.period_known OR ch.employment_status = 'ongoing')
+                         ORDER BY (ch.employment_status = 'ongoing') DESC,
+                                  /*
+                                    NULLS LAST, which matters only now that an undated row can
+                                    reach this ORDER BY at all: DESC puts NULL first in Postgres,
+                                    so without it an undated employment with no status would
+                                    outrank every dated one.
+                                  */
+                                  ch.start_day DESC NULLS LAST,
                                   (ch.end_day IS NULL) DESC,
                                   ch.id DESC
                          LIMIT 1
@@ -511,20 +975,83 @@ public final class ManagerMergeService {
         */
         return employerFor(conn, survivor)
             .compose(survivorEmployer -> requireResolvableEmployer(conn, absorbed, survivor)
-                .compose(absorbedEmployer ->
-                    EmploymentMaterialisation.write(conn, survivor, survivorEmployer,
-                            new long[] { survivor }, sourceRef,
-                            EmploymentMaterialisation.StatusFromRecord.LEAVE_UNKNOWN)
-                        .compose(survivorRow -> {
-                            if (survivorRow != null) n.headlinesMaterialised++;
-                            return EmploymentMaterialisation.write(conn, absorbed,
-                                    absorbedEmployer, new long[] { survivor, absorbed }, sourceRef,
-                                    EmploymentMaterialisation.StatusFromRecord.LEAVE_UNKNOWN);
-                        })
-                        .map(absorbedRow -> {
-                            if (absorbedRow != null) n.headlinesMaterialised++;
-                            return null;
-                        })));
+                .compose(absorbedEmployer -> statesACurrentJob(conn, absorbed)
+                    .compose(absorbedIsASubmission ->
+                        EmploymentMaterialisation.write(conn, survivor, survivorEmployer,
+                                new long[] { survivor }, sourceRef,
+                                EmploymentMaterialisation.StatusFromRecord.LEAVE_UNKNOWN)
+                            .compose(survivorRow -> {
+                                if (survivorRow != null) n.headlinesMaterialised++;
+                                return EmploymentMaterialisation.write(conn, absorbed,
+                                        absorbedEmployer, new long[] { survivor, absorbed },
+                                        sourceRef,
+                                        absorbedIsASubmission
+                                            ? EmploymentMaterialisation.StatusFromRecord.ASSERT
+                                            : EmploymentMaterialisation.StatusFromRecord
+                                                  .LEAVE_UNKNOWN);
+                            })
+                            .map(absorbedRow -> {
+                                if (absorbedRow != null) n.headlinesMaterialised++;
+                                return null;
+                            }))));
+    }
+
+    /**
+     * Whether the absorbed row is a SUBMISSION STATING WHERE SOMEBODY WORKS NOW.
+     *
+     * <h2>The bug this closes, which is the second report of the same loss</h2>
+     *
+     * <p>Reported by the user: a manager in the pending queue, same name as a published profile,
+     * different employer and different title, because the person had changed jobs. Approving it
+     * offered the merge, the merge was taken, and "the new title, positione etc WAS NOT KEPT ...
+     * no remenance of the new role appeared - just the old one".
+     *
+     * <p>The employment itself was never lost - {@link #materialiseHeadlineEmployments} writes it
+     * and {@code bothHeadlineEmploymentsSurviveAMerge} proves it. What was lost is any statement
+     * that it is the job they hold NOW, and without that statement two separate rules each hid it:
+     * {@link #adoptMostRecentRole} would not promote an undated employment to the headline, so the
+     * top of the profile went on naming the old job; and the trajectory orders an undated stage as
+     * the oldest, so the new job drew at the far end of their history. Kept in the database,
+     * invisible on the page, which from the outside is indistinguishable from discarded.
+     *
+     * <h2>Why a submission may assert it when a merge may not</h2>
+     *
+     * <p>{@link #materialiseHeadlineEmployments} deliberately refuses to assert present employment,
+     * because an admin merging two profiles has said they are one person and nothing more. That is
+     * right, and it stays right, for two profiles that were both already published.
+     *
+     * <p>It is not right here. A pending submission is somebody writing down where this person
+     * works, now, and an admin deciding that submission is accepting that statement. The basis is
+     * honestly {@code moderator} stamped {@code now()}, because a moderator is what decided it.
+     * Declining to record it does not leave the question open: it leaves the OLD employer asserted
+     * and the new one mute, which is a worse answer than either.
+     *
+     * <h2>What is excluded, and why each exclusion is needed</h2>
+     *
+     * <ul>
+     *   <li><b>Anything already published</b> - approved, ghost, rejected. Only a row still
+     *       awaiting a decision is a submission being decided;</li>
+     *   <li><b>A title nobody stated.</b> {@code title_is_fallback} (V133) marks the placeholder
+     *       the discovery pipeline stores because {@code managers.title} is NOT NULL. Asserting a
+     *       researched placeholder as somebody's current job is exactly the manufactured
+     *       determination the refusal above exists to prevent;</li>
+     *   <li><b>An empty title</b>, which a search-created row carries when nobody typed one.</li>
+     * </ul>
+     *
+     * <p>{@code managers.status} is NOT checked here. {@link EmploymentMaterialisation} already
+     * requires {@code status = 'active'} before it writes {@code ongoing}, so a submission about
+     * somebody recorded as retired records no present employment, and duplicating that test here
+     * would be a second place for the rule to drift.
+     */
+    private Future<Boolean> statesACurrentJob(SqlConnection conn, long managerId) {
+        return conn.preparedQuery("""
+                SELECT approval_status = 'pending_approval'
+                   AND NOT title_is_fallback
+                   AND COALESCE(TRIM(title), '') <> '' AS stated
+                  FROM managers WHERE id = $1
+                """).execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().hasNext()
+                       && Boolean.TRUE.equals(rs.iterator().next().getBoolean("stated")));
     }
 
     /**
@@ -1412,9 +1939,19 @@ public final class ManagerMergeService {
          * just ran: it is how many employments would have been lost before this existed.
          */
         int headlinesMaterialised;
+        /**
+         * Roles the admin's arrangement actually wrote to.
+         *
+         * <p>Reported because an arrangement that silently matched nothing looks exactly like one
+         * that was applied, and the pair an entry names is resolved in SQL rather than by the
+         * caller: a typed title or a superseded role is a row that is not there, and the admin has
+         * to be able to tell that from a merge that did as it was told.
+         */
+        int rolesArranged;
 
         JsonObject toJson() {
             return new JsonObject()
+                .put("rolesArranged",     rolesArranged)
                 .put("mergeEventId",      eventId)
                 // 'moved' and 'parked' keep the names the previous merge reported, because the
                 // admin client reads them. 'parked' no longer means soft-deleted: it is the count

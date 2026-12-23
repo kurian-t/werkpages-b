@@ -274,6 +274,13 @@ public class ReviewRepository {
                                OR (end_date IS NULL AND employment_status <> 'ended')) AS is_current,
                        MIN(company_id)      AS company_id,
                        /*
+                         THE ORDER AN ADMIN STATED (V141), carried onto the tile so a trajectory
+                         built from RATED segments honours it too. MIN because a tile can be
+                         several rows and the earliest stated position is the tile's position; a
+                         tile nobody arranged is NULL and falls back to dates.
+                       */
+                       MIN(display_order)   AS display_order,
+                       /*
                          WHICH ROWS THIS TILE IS, so nobody has to work it out from the name.
 
                          The client used to find the career_history row behind a tile by matching
@@ -409,7 +416,13 @@ public class ReviewRepository {
                 */
                 COALESCE(picked_co.logo_url, named_co.logo_url) AS logo_url,
                 ch.entry_ids AS entry_ids,
-                ch.entry_periods AS entry_periods
+                ch.entry_periods AS entry_periods,
+                /*
+                  Only a career_history row can carry a stated order, so a tile that exists purely
+                  because somebody rated a job - with no employment recorded for it - has none and
+                  falls back to dates. That is the right answer: nobody has placed it.
+                */
+                ch.display_order AS display_order
               FROM ch FULL OUTER JOIN rv ON ch.ck = rv.ck AND ch.tk = rv.tk
               LEFT JOIN companies picked_co ON picked_co.id = ch.company_id
               LEFT JOIN companies named_co  ON LOWER(TRIM(named_co.name)) = COALESCE(ch.ck, rv.ck)

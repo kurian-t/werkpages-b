@@ -383,18 +383,20 @@ class Phase2FreshInstallIntegrationTest {
           every manager profile, and keeps the rows it overwrote in managers_logo_snapshot_backup.
 
           THIS CONSTANT MOVES WITH EVERY MIGRATION. It has been 127, 128, 129, 130, 134, 135, 136,
-          137, 138, 139 and now 140 - V137 repairs the misspelled job titles the curated vocabulary
+          137, 138, 139, 140 and now 141 - V137 repairs the misspelled job titles the curated vocabulary
           was spreading, V138 adds the approved-alias store so that title corrections accumulate
           instead of being written as one-off migrations, V139 gives the pass that fills it its own
           metered workstream and the alias store its fifth state, and V140 adds the Analytics
-          Readiness configuration and its APPEND-ONLY snapshot record. The head is asserted so that
-          a migration added without being thought about shows up here.
+          Readiness configuration and its APPEND-ONLY snapshot record, and V141 gives career_history
+          a display_order so an admin can place the roles a merge brings together. The head is
+          asserted so that a migration added without being thought about shows up here.
 
-          V140 was thought about: it adds no column to a rated table, changes no existing
-          semantics, and its only touches to shared tables are four nullable settings columns and
-          one partial index on `reviews`. RMM reads every object it creates and writes none of them.
+          V141 was thought about: one nullable INTEGER on a shared table, no default, no constraint,
+          no index. Every reader falls back to dates when it is NULL, which it is on every row that
+          exists, so the column changes nothing until the merge arrangement fills it in. An RMM
+          INSERT that omits it is unaffected (CLAUDE.md section 10).
         */
-        assertEquals("140", await(pool.query("""
+        assertEquals("141", await(pool.query("""
                 SELECT version FROM flyway_schema_history
                  WHERE success AND version IS NOT NULL
                  ORDER BY installed_rank DESC LIMIT 1

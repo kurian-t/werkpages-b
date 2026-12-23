@@ -5851,6 +5851,90 @@ paths:
         '404':
           description: Company not found
 
+  /api/admin/managers/{keepId}/merge/{mergeId}/preview:
+    get:
+      operationId: previewManagerMerge
+      summary: The roles the merged profile will have (admin only)
+      description: >-
+        Runs the merge in a transaction and rolls it back, so the answer is exactly what will
+        happen rather than a prediction of it. Several of the roles do not exist yet: a job
+        asserted only on a manager record becomes a career history row when the merge writes it,
+        and an equivalent role is superseded and drops out. Both are decided by rules with real
+        subtlety, so they are executed rather than reimplemented here.
+
+
+        Takes the same locks the merge takes and refuses for the same reasons, which is the
+        honest moment to find out. One entry per role the trajectory will draw, in the order it
+        would draw them.
+      tags:
+        - Admin
+      parameters:
+        - in: path
+          name: keepId
+          required: true
+          schema:
+            type: integer
+        - in: path
+          name: mergeId
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The roles the merge will produce
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        companyId:
+                          type: integer
+                          description: The employer, and half of the role's identity.
+                        company:
+                          type: string
+                        title:
+                          type: string
+                          description: The other half. Matched through normalise_title on the way back.
+                        periods:
+                          type: integer
+                          description: >-
+                            How many career history rows this one role covers. More than one and a
+                            single pair of dates cannot be applied to it, so the merge refuses
+                            dates for it rather than violating the unique index on a known period.
+                        startDate:
+                          type: string
+                          nullable: true
+                        endDate:
+                          type: string
+                          nullable: true
+                        standing:
+                          type: string
+                          enum: [current, past, unknown]
+                          description: The employment status as recorded, in the arrangement's vocabulary.
+                        order:
+                          type: integer
+                          description: Position in the trajectory, ascending, oldest first.
+                        from:
+                          type: string
+                          enum: [survivor, absorbed, both]
+                          description: >-
+                            Which profile asserted this role. "both" is the ordinary duplicate,
+                            one job recorded twice, and is worth saying so that an admin seeing
+                            one tile where they expected two knows nothing was lost.
+        '400':
+          description: Invalid request
+        '403':
+          description: Forbidden
+        '404':
+          description: Manager not found
+        '409':
+          description: The merge itself would be refused, and says why
+
   /api/admin/managers/{keepId}/merge/{mergeId}:
     post:
       operationId: mergeManagers
@@ -5868,6 +5952,49 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                roles:
+                  type: array
+                  description: >-
+                    The roles as the admin arranged them, from the preview. Omitted, the merge
+                    behaves exactly as it always has and places nothing: the arrangement is this
+                    operation being told where the roles go, not a different operation.
+                  items:
+                    type: object
+                    required: [companyId, title]
+                    properties:
+                      companyId:
+                        type: integer
+                      title:
+                        type: string
+                      order:
+                        type: integer
+                        description: Position in the trajectory, ascending, oldest first.
+                      startDate:
+                        type: string
+                        nullable: true
+                        description: >-
+                          YYYY-MM-DD, or absent to leave whatever is recorded alone. Absent is not
+                          "clear it": the dialog sends every role back whether or not its dates
+                          were touched, and treating a blank as a deletion would strip dates a
+                          contributor supplied.
+                      endDate:
+                        type: string
+                        nullable: true
+                      standing:
+                        type: string
+                        enum: [current, past, unknown]
+                        description: >-
+                          unknown writes nothing about employment at all, which is why it exists:
+                          an admin who declines to pick a current role has not said the person
+                          works nowhere. At most one role may be current, and that one becomes the
+                          profile's headline.
       responses:
         '200':
           description: Merge successful
@@ -7658,6 +7785,20 @@ paths:
           name: offset
           schema:
             type: integer
+        - in: query
+          name: filterType
+          description: >-
+            Narrow every cohort to one cohort of another kind, so two dimensions read together:
+            type=country with filterType=industry and filterKey=retail answers "retail, by
+            country". Must be given with filterKey. Platform is not accepted: it excludes nothing.
+          schema:
+            type: string
+            enum: [industry, company, country, role_family, seniority]
+        - in: query
+          name: filterKey
+          description: The cohort key to narrow to, as the filter dimension reports it.
+          schema:
+            type: string
       responses:
         '200':
           description: Cohorts with their criteria verdicts
@@ -7675,7 +7816,9 @@ paths:
                     items:
                       type: object
         '400':
-          description: Unknown dimension, or a limit or offset out of range
+          description: >-
+            Unknown dimension or filterType, a limit or offset out of range, or one half of the
+            filter given without the other
         '401':
           description: Unauthorized
         '403':

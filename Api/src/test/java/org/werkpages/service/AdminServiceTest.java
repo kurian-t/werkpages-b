@@ -675,7 +675,7 @@ class AdminServiceTest {
     void mergeManagers_success_returnsKeepId() throws Exception {
         when(managerRepo.countExistingById(any())).thenReturn(Future.succeededFuture(2));
         when(managerRepo.isMergeable(anyLong())).thenReturn(Future.succeededFuture(true));
-        when(mergeService.mergeManagers(eq(1L), eq(2L), any())).thenReturn(Future.succeededFuture(
+        when(mergeService.mergeManagers(eq(1L), eq(2L), any(), any())).thenReturn(Future.succeededFuture(
             new JsonObject().put("moved", 3).put("parked", 0)));
         // The merge now asks for the plain slug back once the duplicate is retired.
         when(managerRepo.reclaimBaseSlug(1L)).thenReturn(Future.succeededFuture(false));
@@ -704,7 +704,7 @@ class AdminServiceTest {
          */
         when(managerRepo.countExistingById(any())).thenReturn(Future.succeededFuture(2));
         when(managerRepo.isMergeable(anyLong())).thenReturn(Future.succeededFuture(true));
-        when(mergeService.mergeManagers(eq(1L), eq(3L), any())).thenReturn(Future.succeededFuture(
+        when(mergeService.mergeManagers(eq(1L), eq(3L), any(), any())).thenReturn(Future.succeededFuture(
             new JsonObject().put("moved", 0).put("parked", 0)));
         // The merge now asks for the plain slug back once the duplicate is retired.
         when(managerRepo.reclaimBaseSlug(1L)).thenReturn(Future.succeededFuture(false));
@@ -712,7 +712,7 @@ class AdminServiceTest {
         await(service.mergeManagers(ADMIN_AUTH0_ID, 1L, 3L));
 
         InOrder order = inOrder(mergeService, managerRepo);
-        order.verify(mergeService).mergeManagers(eq(1L), eq(3L), any());
+        order.verify(mergeService).mergeManagers(eq(1L), eq(3L), any(), any());
         order.verify(managerRepo).reclaimBaseSlug(1L);
         verify(reviewRepo, never()).deleteByManager(anyLong());
     }

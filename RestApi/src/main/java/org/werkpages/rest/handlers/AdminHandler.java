@@ -737,8 +737,34 @@ public class AdminHandler {
         } catch (NumberFormatException e) {
             bad(ctx, "Invalid manager ID"); return;
         }
-        service.mergeManagers(auth0Id, keepId, mergeId)
+        /*
+          The arrangement, when the dialog sends one. bodyOrEmpty because the body is optional and
+          a merge without one is the behaviour this endpoint has always had - a caller that predates
+          the arrangement must not start failing.
+        */
+        service.mergeManagers(auth0Id, keepId, mergeId,
+                              bodyOrEmpty(ctx).getJsonArray("roles"))
             .onSuccess(json -> ctx.response().putHeader("Content-Type", "application/json").end(json.encode()))
+            .onFailure(err -> ManagersHandler.handleError(ctx, err));
+    }
+
+    /**
+     * GET /api/admin/managers/:keepId/merge/:mergeId/preview - the roles the merge will produce.
+     *
+     * <p>What the arrangement dialog is built from. It runs the merge and rolls it back, so it is
+     * as privileged and as slow as the merge; see {@code ManagerMergeService.previewMerge}.
+     */
+    public void handlePreviewManagerMerge(RoutingContext ctx) {
+        String auth0Id = ctx.get("auth0Id");
+        long keepId, mergeId;
+        try {
+            keepId  = Long.parseLong(ctx.pathParam("keepId"));
+            mergeId = Long.parseLong(ctx.pathParam("mergeId"));
+        } catch (NumberFormatException e) {
+            bad(ctx, "Invalid manager ID"); return;
+        }
+        service.previewManagerMerge(auth0Id, keepId, mergeId)
+            .onSuccess(roles -> ok(ctx, new JsonObject().put("data", roles)))
             .onFailure(err -> ManagersHandler.handleError(ctx, err));
     }
 
@@ -1501,7 +1527,38 @@ public class AdminHandler {
         int offset = parseIntOr(ctx.queryParams().get("offset"), 0);
         if (limit < 1 || limit > 500) { bad(ctx, "limit must be between 1 and 500"); return; }
         if (offset < 0)               { bad(ctx, "offset must not be negative");     return; }
-        withReadiness(ctx, adminId -> analyticsReadiness.dimension(dim, limit, offset));
+
+        /*
+          THE INTERSECTION. Both halves are required together: a filter dimension with no key, or
+          a key with no dimension, is a request that cannot mean anything, and answering it with
+          the unfiltered figures would show a number that looks like the intersection and is not.
+        */
+        String filterType = ctx.queryParams().get("filterType");
+        String filterKey  = ctx.queryParams().get("filterKey");
+        boolean hasType = filterType != null && !filterType.isBlank();
+        boolean hasKey  = filterKey  != null && !filterKey.isBlank();
+        if (hasType != hasKey) {
+            bad(ctx, "filterType and filterKey must be given together");
+            return;
+        }
+
+        org.werkpages.repository.AnalyticsReadinessRepository.Filter filter = null;
+        if (hasType) {
+            var filterDim = org.werkpages.repository.AnalyticsReadinessRepository.Dimension
+                .of(filterType);
+            if (filterDim == null
+                || filterDim == org.werkpages.repository.AnalyticsReadinessRepository
+                                    .Dimension.PLATFORM) {
+                bad(ctx, "Unknown filterType: use industry, company, country, role_family or "
+                       + "seniority. Platform narrows nothing.");
+                return;
+            }
+            filter = new org.werkpages.repository.AnalyticsReadinessRepository
+                .Filter(filterDim, filterKey);
+        }
+
+        final var narrowing = filter;
+        withReadiness(ctx, adminId -> analyticsReadiness.dimension(dim, limit, offset, narrowing));
     }
 
     /** GET /api/admin/analytics-readiness/maturity */

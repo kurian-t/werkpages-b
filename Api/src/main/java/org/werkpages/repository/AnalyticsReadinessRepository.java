@@ -62,12 +62,12 @@ public class AnalyticsReadinessRepository {
      * Nothing a caller sends ever reaches the SQL text: a request names a member or it is refused.
      */
     public enum Dimension {
-        PLATFORM    ("platform",    "'platform'",              "Platform"),
-        INDUSTRY    ("industry",    "k.industry",              "Industry"),
-        COMPANY     ("company",     "k.company_id::text",      "Company"),
-        COUNTRY     ("country",     "k.declared_country",      "Country"),
-        ROLE_FAMILY ("role_family", "k.role_family",           "Job family"),
-        SENIORITY   ("seniority",   "k.seniority",             "Seniority");
+        PLATFORM    ("platform",    "'platform'",         "'Platform'::text",        "Platform"),
+        INDUSTRY    ("industry",    "k.industry",         "min(k.industry)",         "Industry"),
+        COMPANY     ("company",     "k.company_id::text", "min(k.company_name)",     "Company"),
+        COUNTRY     ("country",     "k.declared_country", "min(k.declared_country)", "Country"),
+        ROLE_FAMILY ("role_family", "k.role_family",      "min(k.role_family)",      "Job family"),
+        SENIORITY   ("seniority",   "k.seniority",        "min(k.seniority)",        "Seniority");
 
         public final String key;
         /**
@@ -79,16 +79,74 @@ public class AnalyticsReadinessRepository {
          * compiles fine and fails at runtime with "missing FROM-clause entry".
          */
         public final String expr;
+        /**
+         * The SQL expression yielding the cohort's HUMAN name, evaluated beside the key.
+         *
+         * <p><b>Why a company cohort needs one and an industry cohort does not.</b> Every other
+         * dimension groups by the thing it is named after, so the key reads as itself: the
+         * industry cohort's key is {@code retail}. A company has to group by {@code company_id},
+         * because two employers may share a name across a merge and because the benchmark and the
+         * privacy verdict are recorded against the id. The key was therefore a bare row id, and
+         * the dashboard showed a column of numbers nobody can read.
+         *
+         * <p><b>Aggregated, because the query groups.</b> {@code GROUP BY 1} groups by the key
+         * alone, so naming a column again is an error unless it is wrapped; {@code min} is that
+         * wrapper and picks nothing, since every row in a company cohort carries the same name.
+         * The platform's label is a constant, which needs no aggregate.
+         *
+         * <p>A constant per member, never built from input, for the same reason as {@link #expr}.
+         */
+        public final String labelExpr;
         public final String label;
 
-        Dimension(String key, String expr, String label) {
-            this.key = key; this.expr = expr; this.label = label;
+        Dimension(String key, String expr, String labelExpr, String label) {
+            this.key = key; this.expr = expr; this.labelExpr = labelExpr; this.label = label;
         }
 
         public static Dimension of(String key) {
             if (key == null) return null;
             for (Dimension d : values()) if (d.key.equals(key)) return d;
             return null;
+        }
+    }
+
+    /**
+     * A narrowing of the population to one cohort of ANOTHER kind, so two dimensions can be read
+     * together.
+     *
+     * <p>This is what answers "how many genuine retail ratings are there in Canada". Grouping by
+     * country with a filter of {@code industry = retail} gives one row per country within retail;
+     * grouping by industry with a filter of {@code country = Canada} gives the transpose. The
+     * platform dimension with a filter gives the single figure for the intersection.
+     *
+     * <h2>It adds no second calculation</h2>
+     *
+     * <p>The filter is ONE extra conjunct in the predicate the cohort query already applies, so
+     * every count, every maximum, every coverage figure and every criterion verdict is produced by
+     * the same expressions over a smaller population. Nothing here recomputes a metric a second
+     * way, which is the only way two numbers on one page can disagree.
+     *
+     * <h2>The key is a bind parameter</h2>
+     *
+     * <p>The DIMENSION is a closed enum whose grouping expression is a compile-time constant, as
+     * above. The KEY is whatever an admin picked out of a list and is therefore never formatted
+     * into the SQL text: it binds as {@code $1}. A cohort key can be an arbitrary company name or
+     * country string, and one of them containing a quote must be a cohort that matches nothing,
+     * not a syntax error and certainly not an injection.
+     */
+    public record Filter(Dimension dimension, String key) {
+        public Filter {
+            if (dimension == null) {
+                throw new IllegalArgumentException("a filter needs a dimension");
+            }
+            if (dimension == Dimension.PLATFORM) {
+                // Every rating is on the platform, so this narrows nothing and would only read as
+                // though it did.
+                throw new IllegalArgumentException("platform cannot be a filter: it excludes nothing");
+            }
+            if (key == null || key.isBlank()) {
+                throw new IllegalArgumentException("a filter needs a key");
+            }
         }
     }
 
@@ -165,7 +223,7 @@ public class AnalyticsReadinessRepository {
      */
     private static final String CLASSIFIED = """
         , k AS (
-            SELECT e.*, c.industry, ra.role_family, ra.seniority
+            SELECT e.*, c.industry, c.name AS company_name, ra.role_family, ra.seniority
               FROM e
               LEFT JOIN companies   c  ON c.id = e.company_id
               LEFT JOIN role_aliases ra
@@ -194,7 +252,7 @@ public class AnalyticsReadinessRepository {
      * staying true would be a breakdown that silently stops adding up.
      */
     public Future<List<Row>> cohorts(Dimension dim) {
-        return cohorts(dim, 0);
+        return cohorts(dim, 0, null);
     }
 
     /**
@@ -205,14 +263,31 @@ public class AnalyticsReadinessRepository {
      * four aggregations without the planner materialising it four times.
      */
     public Future<List<Row>> cohorts(Dimension dim, int windowMonths) {
+        return cohorts(dim, windowMonths, null);
+    }
+
+    /**
+     * The same cohorts narrowed to one cohort of another kind; {@code null} is unnarrowed.
+     *
+     * <p>See {@link Filter} for why this is one conjunct rather than a second query.
+     */
+    public Future<List<Row>> cohorts(Dimension dim, int windowMonths, Filter filter) {
         if (windowMonths < 0) throw new IllegalArgumentException("windowMonths must not be negative");
         final String window = windowMonths == 0 ? "TRUE"
             : "k.created_at >= now() - make_interval(months => " + windowMonths + ")";
+        /*
+          The filter's key binds; only its dimension's constant expression is formatted. The
+          predicate is assembled once and used by all three aggregations, so a cohort, its top
+          contributor and its top company are always measured over exactly the same rows.
+        */
+        final String narrowed = filter == null ? "TRUE" : filter.dimension().expr + " = $1";
+        final String scope = notNullFilter(dim) + " AND " + window + " AND " + narrowed;
         StringBuilder sql = new StringBuilder(eligible()).append(CLASSIFIED);
 
         sql.append("""
             , agg AS (
                 SELECT %s AS dimension_key,
+                       %s AS dimension_label,
                        count(*)                                                  AS eligible_ratings,
                        count(*) FILTER (WHERE k.user_id IS NOT NULL)             AS attributed_ratings,
                        count(DISTINCT k.user_id) FILTER (WHERE k.user_id IS NOT NULL)
@@ -269,7 +344,7 @@ public class AnalyticsReadinessRepository {
                  WHERE %s
                  GROUP BY 1
             )
-            """.formatted(dim.expr, notNullFilter(dim) + " AND " + window));
+            """.formatted(dim.expr, dim.labelExpr, scope));
 
         // The two non-additive maxima. Separate aggregations because a maximum over a per-entity
         // count cannot be expressed in the same GROUP BY as the counts themselves.
@@ -290,8 +365,7 @@ public class AnalyticsReadinessRepository {
                 SELECT dimension_key, max(n) AS largest_company_ratings
                   FROM per_company GROUP BY 1
             )
-            """.formatted(dim.expr, notNullFilter(dim) + " AND " + window,
-                           dim.expr, notNullFilter(dim) + " AND " + window));
+            """.formatted(dim.expr, scope, dim.expr, scope));
 
         sql.append("""
             SELECT agg.*, tc.largest_contributor_ratings, tk.largest_company_ratings
@@ -301,7 +375,9 @@ public class AnalyticsReadinessRepository {
              ORDER BY agg.eligible_ratings DESC, agg.dimension_key
             """);
 
-        return db.preparedQuery(sql.toString()).execute().map(AnalyticsReadinessRepository::toList);
+        var query = db.preparedQuery(sql.toString());
+        var rows = filter == null ? query.execute() : query.execute(Tuple.of(filter.key()));
+        return rows.map(AnalyticsReadinessRepository::toList);
     }
 
     /**

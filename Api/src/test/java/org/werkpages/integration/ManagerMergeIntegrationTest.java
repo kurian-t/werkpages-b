@@ -2451,4 +2451,529 @@ class ManagerMergeIntegrationTest {
     private static <T> T await(Future<T> future) throws Exception {
         return future.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
     }
+
+    // ── the pending queue: approving a job change ────────────────────────────
+    //
+    // REPORTED BY THE USER, and this is the SECOND report of the same loss:
+    //
+    //   "i had a manager in the pending queue, with the same name but different company and title
+    //    already published. This individual switched jobs. When i clicked approve the website
+    //    rightfully said a person with this name exists and would you like to merge. I said yes.
+    //    The new title, positione etc WAS NOT KEPT and when i went to the profile no remenance of
+    //    the new role appeared - just the old one."
+    //
+    // bothHeadlineEmploymentsSurviveAMerge already covers two APPROVED profiles and passes. The
+    // queue case is the one an admin actually reaches, and the row it absorbs is
+    // pending_approval, never approved. These tests exist to say whether that difference matters,
+    // and to check the answer where the user checked it: on the profile payload, not only in
+    // career_history.
+
+    /**
+     * THE PENDING SUBMISSION'S JOB IS KEPT.
+     *
+     * <p>Same person, new employer, new title, sitting in the queue. Approving it against the
+     * published profile must leave both jobs on the record.
+     */
+    @Test
+    void aPendingJobChangeKeepsItsNewRole() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        setApproval(absorbed, "pending_approval");
+
+        merge();
+
+        assertEquals(List.of("Globex | Depot Manager | accepted | import | period_known=false",
+                             "Halverson Logistics | Operations Lead | accepted | import | "
+                           + "period_known=false"),
+            historyOf(survivor),
+            "the job somebody submitted from the queue is still on the record after approval");
+    }
+
+    /**
+     * AND IT IS ON THE PROFILE THE ADMIN THEN OPENS.
+     *
+     * <p>The layer the user actually looked at. career_history holding the row proves the merge
+     * wrote it; it does not prove the profile serves it, and "no remenance of the new role
+     * appeared" is a statement about the page.
+     */
+    @Test
+    void theNewRoleIsServedOnTheProfile() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        setApproval(absorbed, "pending_approval");
+
+        merge();
+
+        assertEquals(List.of("Globex | Depot Manager", "Halverson Logistics | Operations Lead"),
+            profileRolesOf(survivor),
+            "both jobs are in the careerHistory the profile endpoint serves");
+    }
+
+    /** The careerHistory the profile payload actually carries, as "company | title". */
+    private List<String> profileRolesOf(long managerId) throws Exception {
+        Row row = await(managers.findById(managerId, null)).orElseThrow();
+        io.vertx.core.json.JsonArray history =
+            new io.vertx.core.json.JsonArray(row.getValue("career_history").toString());
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < history.size(); i++) {
+            JsonObject ch = history.getJsonObject(i);
+            out.add(ch.getString("company") + " | " + ch.getString("title"));
+        }
+        out.sort(String::compareTo);
+        return out;
+    }
+
+    private void setApproval(long managerId, String status) throws Exception {
+        await(pool.preparedQuery("UPDATE managers SET approval_status = $2 WHERE id = $1")
+            .execute(Tuple.of(managerId, status)));
+    }
+
+    /**
+     * AND THE PROFILE SAYS WHERE THEY WORK NOW.
+     *
+     * <p>The header of the profile is {@code managers.company} / {@code managers.title}. An admin
+     * approving a newer submission against an older published profile has said this person changed
+     * jobs, so the top of the page has to name the job they changed TO.
+     */
+    @Test
+    void theHeadlineNamesTheJobTheySwitchedTo() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        setApproval(absorbed, "pending_approval");
+
+        merge();
+
+        assertEquals("Globex | Depot Manager", headlineOf(survivor),
+            "the profile names the job the pending submission reported, not the one it replaced");
+    }
+
+    /** The company and title at the top of the profile. */
+    private String headlineOf(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT company || ' | ' || title AS h FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getString("h")));
+    }
+
+    /**
+     * A RESEARCHED PLACEHOLDER IS NOT A STATEMENT ABOUT ANYBODY'S JOB.
+     *
+     * <p>{@code title_is_fallback} (V133) marks the title the discovery pipeline had to store
+     * because {@code managers.title} is NOT NULL, not one anybody stated. Treating it as a current
+     * job would promote a guess to the top of a profile, which is the manufactured determination
+     * the merge refuses to make.
+     */
+    @Test
+    void aResearchedPlaceholderTitleAssertsNothing() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Manager",         globex);
+        setApproval(absorbed, "pending_approval");
+        await(pool.preparedQuery("UPDATE managers SET title_is_fallback = TRUE WHERE id = $1")
+            .execute(Tuple.of(absorbed)));
+
+        merge();
+
+        assertEquals("Halverson Logistics | Operations Lead", headlineOf(survivor),
+            "a placeholder title never becomes the job at the top of the profile");
+        assertEquals("unknown", employmentStatusLabelOf(survivor, "Manager"),
+            "and no present employment is asserted on its behalf");
+    }
+
+    /**
+     * MERGING TWO PUBLISHED PROFILES STILL ASSERTS NOTHING.
+     *
+     * <p>The refusal this work narrows is correct wherever it still applies: an admin merging two
+     * profiles that were both already live has said they are one person, and nothing about where
+     * that person works today. Only a submission awaiting a decision carries that statement.
+     */
+    @Test
+    void mergingTwoPublishedProfilesAssertsNoPresentEmployment() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        // Both approved, which is what the fixture already does. Said out loud because it is the
+        // whole point of the test.
+        setApproval(absorbed, "approved");
+
+        merge();
+
+        assertEquals("unknown", employmentStatusLabelOf(survivor, "Depot Manager"),
+            "no present employment is manufactured for a merge of two live profiles");
+        assertEquals("Halverson Logistics | Operations Lead", headlineOf(survivor),
+            "and the headline does not move, because nothing said the other job is current");
+    }
+
+    /** The employment_status on one of a manager's roles, by title. */
+    private String employmentStatusLabelOf(long managerId, String title) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT employment_status FROM career_history "
+                + "WHERE manager_id = $1 AND title = $2")
+            .execute(Tuple.of(managerId, title))
+            .map(rs -> rs.iterator().hasNext()
+                       ? rs.iterator().next().getString("employment_status") : "no row"));
+    }
+
+    // ── the arrangement an admin confirms when they merge ─────────────────────
+    //
+    // Asked for after the second report that a merged job had vanished:
+    //
+    //   "just make the merge allow me to determine the order of the roles (which appears where in
+    //    the career trajectory upon merge) and also what role is current and which one is past. One
+    //    merged, the managers company, title, name, country in the header of the profile should
+    //    reflect the most recent role. and career trajectory should appear properly - in order."
+    //
+    // and then: "I should be able to set dates as well if the roles if i know them".
+    //
+    // The reason an admin has to be asked at all is that the system cannot know. A manager record
+    // says WHERE somebody works and never SINCE WHEN, so a job that arrives through a merge has no
+    // dates to be ordered by and nothing saying whether it is still held.
+
+    /**
+     * THE ADMIN'S ORDER IS THE ORDER, AND THEIR CURRENT ROLE IS THE HEADLINE.
+     *
+     * <p>Two jobs, neither with a date, which is exactly what a merge produces. Nothing in the data
+     * can place them, so the arrangement does: the Globex job is second and is the one held now.
+     */
+    @Test
+    void theArrangementPlacesTheRolesAndNamesTheCurrentOne() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        JsonObject m = mergeArranged(
+            arrange(companyId, "Operations Lead", 1, null, null, "past"),
+            arrange(globex,    "Depot Manager",   2, null, null, "current"));
+
+        assertEquals(2, m.getInteger("rolesArranged"), "both roles were written to");
+        assertEquals(List.of("1 | Operations Lead", "2 | Depot Manager"), orderOf(survivor),
+            "the trajectory carries the positions the admin gave, oldest first");
+        assertEquals("Globex | Depot Manager", headlineOf(survivor),
+            "and the header names the job they said is current");
+    }
+
+    /**
+     * "NOT SURE" WRITES NOTHING ABOUT EMPLOYMENT.
+     *
+     * <p>The third standing exists so that declining to pick a current role is not recorded as
+     * "this person works nowhere". An admin who does not know leaves the employment question
+     * exactly as they found it, and only the position is written.
+     */
+    @Test
+    void anUnknownStandingAssertsNothing() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        mergeArranged(arrange(companyId, "Operations Lead", 1, null, null, "unknown"),
+                      arrange(globex,    "Depot Manager",   2, null, null, "unknown"));
+
+        assertEquals("unknown", employmentStatusLabelOf(survivor, "Depot Manager"));
+        assertEquals("unknown", employmentStatusLabelOf(survivor, "Operations Lead"));
+        assertEquals(List.of("1 | Operations Lead", "2 | Depot Manager"), orderOf(survivor),
+            "the order is still placed, because that is a separate question");
+    }
+
+    /** Two current roles is not an arrangement, and the whole merge is refused rather than guessed. */
+    @Test
+    void twoCurrentRolesAreRefused() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        Exception e = assertThrows(Exception.class, () -> mergeArranged(
+            arrange(companyId, "Operations Lead", 1, null, null, "current"),
+            arrange(globex,    "Depot Manager",   2, null, null, "current")));
+
+        assertTrue(String.valueOf(e.getMessage()).contains("Only one role can be the current one"),
+            "it says what is wrong: " + e.getMessage());
+        assertEquals(0, mergeEventCount(), "and nothing was merged, because it is one transaction");
+    }
+
+    /**
+     * DATES AN ADMIN KNOWS ARE WRITTEN, AND MAKE THE PERIOD KNOWN.
+     *
+     * <p>{@code career_period_known_has_a_date} ties {@code period_known} to having a start date, so
+     * the flag follows the dates rather than being sent alongside them: two writers for one
+     * invariant is how they come apart.
+     */
+    @Test
+    void datesAreWrittenAndThePeriodBecomesKnown() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        mergeArranged(
+            arrange(companyId, "Operations Lead", 1,
+                    java.time.LocalDate.parse("2018-03-01"),
+                    java.time.LocalDate.parse("2023-09-30"), "past"),
+            arrange(globex, "Depot Manager", 2,
+                    java.time.LocalDate.parse("2023-10-01"), null, "current"));
+
+        assertEquals("2018-03-01 | 2023-09-30 | true", periodOf(survivor, "Operations Lead"));
+        assertEquals("2023-10-01 | null | true", periodOf(survivor, "Depot Manager"));
+        assertEquals("ended|end_date", statusPairOf(survivor, "Operations Lead"),
+            "a stated end date is what grounds 'ended', rather than the admin's say-so alone");
+        assertEquals("ongoing|moderator", statusPairOf(survivor, "Depot Manager"));
+    }
+
+    /**
+     * A ROLE THAT IS SEVERAL PERIODS REFUSES ONE PAIR OF DATES.
+     *
+     * <p>One employer and title can be two jobs: somebody leaves and returns, and
+     * {@code career_unique_known_employment} permits it because it is UNIQUE on
+     * {@code (manager_id, company_id, title_key, start_day)}. Writing one start date across both
+     * would give two live periods the same start day and the index would refuse it - after the merge
+     * had moved everything, as a constraint violation naming an index. So it is refused up front,
+     * naming the role.
+     */
+    @Test
+    void aRoleOfSeveralPeriodsRefusesASinglePairOfDates() throws Exception {
+        insertRole(survivor, "Dispatch Lead", "2015-01-01T00:00:00Z");
+        insertRole(survivor, "Dispatch Lead", "2021-01-01T00:00:00Z");
+
+        Exception e = assertThrows(Exception.class, () -> mergeArranged(
+            arrange(companyId, "Dispatch Lead", 1,
+                    java.time.LocalDate.parse("2015-01-01"), null, "past")));
+
+        assertTrue(String.valueOf(e.getMessage()).contains("separate periods"),
+            "it says why, and what to do instead: " + e.getMessage());
+        assertEquals(0, mergeEventCount(), "nothing was merged");
+    }
+
+    /** The order and standing still apply to such a role; only its dates are refused. */
+    @Test
+    void aRoleOfSeveralPeriodsStillTakesAnOrder() throws Exception {
+        insertRole(survivor, "Dispatch Lead", "2015-01-01T00:00:00Z");
+        insertRole(survivor, "Dispatch Lead", "2021-01-01T00:00:00Z");
+
+        JsonObject m = mergeArranged(arrange(companyId, "Dispatch Lead", 3, null, null, "current"));
+
+        assertEquals(2, m.getInteger("rolesArranged"), "both rows of the one tile are placed");
+        assertEquals("ongoing|moderator", statusPairOf(survivor, "Dispatch Lead"));
+    }
+
+    /**
+     * THE HEADER'S LOCATION FOLLOWS THE CURRENT ROLE.
+     *
+     * <p>Asked for with the rest of the header: a profile that moved to a new employer went on
+     * showing the country of the job it had left, which on a cross-border move is the wrong country
+     * on the page.
+     */
+    @Test
+    void theHeaderTakesTheCurrentRolesCountry() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        await(pool.preparedQuery(
+                "UPDATE managers SET declared_country = 'US', declared_state = 'NY' WHERE id = $1")
+            .execute(Tuple.of(absorbed)));
+
+        mergeArranged(arrange(companyId, "Operations Lead", 1, null, null, "past"),
+                      arrange(globex,    "Depot Manager",   2, null, null, "current"));
+
+        assertEquals("US | NY", locationOf(survivor),
+            "the header names where the current job is, not where the old one was");
+    }
+
+    /** A current role that declares no location never BLANKS the one the profile had. */
+    @Test
+    void aRoleWithNoLocationLeavesTheHeadersAlone() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        mergeArranged(arrange(globex, "Depot Manager", 2, null, null, "current"));
+
+        assertEquals("CA | null", locationOf(survivor),
+            "an unstated location is not a statement that there is none");
+    }
+
+    // ── the preview, which runs the merge and rolls it back ───────────────────
+
+    /**
+     * THE PREVIEW LISTS WHAT THE MERGE WILL PRODUCE, INCLUDING ROLES THAT DO NOT EXIST YET.
+     *
+     * <p>Both of these jobs live only on a manager record. Neither is a {@code career_history} row
+     * until the merge writes one, which is precisely why the preview runs the merge rather than
+     * predicting it.
+     */
+    @Test
+    void thePreviewNamesBothRolesAndWhereEachCameFrom() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        io.vertx.core.json.JsonArray preview = await(merges.previewMerge(survivor, absorbed, admin));
+
+        assertEquals(List.of("Depot Manager | absorbed | 1", "Operations Lead | survivor | 1"),
+            previewSummary(preview),
+            "every role the merged profile will have, each naming the profile that asserted it");
+    }
+
+    /**
+     * AND IT CHANGES NOTHING.
+     *
+     * <p>The merge really runs, so the only thing standing between a preview and a merge is the
+     * rollback. If that were ever broken, opening the dialog would merge the profiles.
+     */
+    @Test
+    void thePreviewLeavesBothProfilesExactlyAsTheyWere() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+        UUID rating = insertLegacyReview(absorbed, "Globex", "Depot Manager", "Ash B", null);
+
+        await(merges.previewMerge(survivor, absorbed, admin));
+
+        assertEquals(0, mergeEventCount(), "no merge was recorded");
+        assertEquals(absorbed, managerOf(rating), "the rating did not move");
+        assertEquals(List.of(), historyOf(survivor), "no employment was materialised");
+        assertEquals("approved", approvalOf(absorbed), "the absorbed profile was not retired");
+        assertEquals("Halverson Logistics | Operations Lead", headlineOf(survivor),
+            "and the headline did not move");
+    }
+
+    /** The same duplicate on both sides is ONE role, and the preview says so rather than listing it twice. */
+    @Test
+    void thePreviewReportsADuplicateRoleOnce() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Halverson Logistics", "Operations Lead", companyId);
+
+        io.vertx.core.json.JsonArray preview = await(merges.previewMerge(survivor, absorbed, admin));
+
+        assertEquals(List.of("Operations Lead | both | 1"), previewSummary(preview),
+            "one job recorded twice is one role, and reporting it as on both is how an admin "
+          + "knows nothing was lost");
+    }
+
+    /** An employer the platform does not hold refuses the preview, exactly as it refuses the merge. */
+    @Test
+    void thePreviewRefusesWhatTheMergeWouldRefuse() throws Exception {
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadlineUnlinked(absorbed, "Nowhere Freight Ltd", "Depot Manager");
+
+        Exception e = assertThrows(Exception.class,
+            () -> await(merges.previewMerge(survivor, absorbed, admin)));
+
+        assertTrue(String.valueOf(e.getMessage()).contains("Nowhere Freight Ltd"),
+            "the refusal names the employer, which is the thing to go and fix: " + e.getMessage());
+    }
+
+    // ── helpers for the arrangement ──────────────────────────────────────────
+
+    private ManagerMergeService.RoleArrangement arrange(
+            long companyIdValue, String title, int order,
+            java.time.LocalDate start, java.time.LocalDate end, String standing) {
+        return new ManagerMergeService.RoleArrangement(
+            companyIdValue, title, order, start, end, standing);
+    }
+
+    private JsonObject mergeArranged(ManagerMergeService.RoleArrangement... roles) throws Exception {
+        return await(merges.mergeManagers(survivor, absorbed, admin, List.of(roles)));
+    }
+
+    /** "display_order | title" for every placed role, in the order the trajectory would draw it. */
+    private List<String> orderOf(long managerId) throws Exception {
+        return await(pool.preparedQuery("""
+                SELECT display_order || ' | ' || title AS r
+                  FROM career_history
+                 WHERE manager_id = $1 AND display_order IS NOT NULL
+                 ORDER BY display_order, title
+                """).execute(Tuple.of(managerId))
+            .map(rs -> { List<String> out = new ArrayList<>();
+                         for (Row r : rs) out.add(r.getString("r")); return out; }));
+    }
+
+    private String periodOf(long managerId, String title) throws Exception {
+        return await(pool.preparedQuery("""
+                SELECT COALESCE(start_day::text, 'null') || ' | '
+                    || COALESCE(end_day::text, 'null')   || ' | '
+                    || period_known AS r
+                  FROM career_history WHERE manager_id = $1 AND title = $2
+                """).execute(Tuple.of(managerId, title))
+            .map(rs -> rs.iterator().next().getString("r")));
+    }
+
+    private String statusPairOf(long managerId, String title) throws Exception {
+        return await(pool.preparedQuery("""
+                SELECT employment_status || '|' || COALESCE(status_basis, 'null') AS r
+                  FROM career_history WHERE manager_id = $1 AND title = $2 LIMIT 1
+                """).execute(Tuple.of(managerId, title))
+            .map(rs -> rs.iterator().next().getString("r")));
+    }
+
+    private String locationOf(long managerId) throws Exception {
+        return await(pool.preparedQuery(
+                "SELECT COALESCE(country,'null') || ' | ' || COALESCE(state,'null') AS r "
+                + "FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getString("r")));
+    }
+
+    private String approvalOf(long managerId) throws Exception {
+        return await(pool.preparedQuery("SELECT approval_status FROM managers WHERE id = $1")
+            .execute(Tuple.of(managerId))
+            .map(rs -> rs.iterator().next().getString("approval_status")));
+    }
+
+    /** "title | from | periods" for each previewed role, sorted so the assertion is stable. */
+    private List<String> previewSummary(io.vertx.core.json.JsonArray preview) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < preview.size(); i++) {
+            JsonObject r = preview.getJsonObject(i);
+            out.add(r.getString("title") + " | " + r.getString("from") + " | "
+                    + r.getInteger("periods"));
+        }
+        out.sort(String::compareTo);
+        return out;
+    }
+
+    /**
+     * AND THE PROFILE SERVES THE ORDER, WHICH IS THE WHOLE POINT.
+     *
+     * <h2>Why this assertion exists separately</h2>
+     *
+     * <p>The reported bug was never that the database lost the role. It had the role.
+     * {@code bothHeadlineEmploymentsSurviveAMerge} passed throughout, because it asked
+     * {@code career_history} and {@code career_history} was right. The page was wrong.
+     *
+     * <p>That is the exact shape CLAUDE.md section 43 warns about: a test that proves the layer the
+     * bug was not in. So the arrangement is checked where a reader meets it - in the payload the
+     * profile endpoint actually serves - and not only in the table it was written to. A
+     * display_order that never reaches the client would be a column that exists and changes
+     * nothing, which is indistinguishable from the bug it was added to fix.
+     */
+    @Test
+    void theProfilePayloadCarriesTheStatedOrder() throws Exception {
+        long globex = insertCompany("Globex");
+        setHeadline(survivor, "Halverson Logistics", "Operations Lead", companyId);
+        setHeadline(absorbed, "Globex",              "Depot Manager",   globex);
+
+        mergeArranged(arrange(companyId, "Operations Lead", 1, null, null, "past"),
+                      arrange(globex,    "Depot Manager",   2, null, null, "current"));
+
+        assertEquals(List.of("2 | Depot Manager | ongoing", "1 | Operations Lead | ended"),
+            profileOrderOf(survivor),
+            "the payload carries each role's stated position and its standing, newest first, "
+          + "which is the order this aggregate emits");
+    }
+
+    /** "displayOrder | title | employmentStatus" out of the careerHistory the profile serves. */
+    private List<String> profileOrderOf(long managerId) throws Exception {
+        Row row = await(managers.findById(managerId, null)).orElseThrow();
+        io.vertx.core.json.JsonArray history =
+            new io.vertx.core.json.JsonArray(row.getValue("career_history").toString());
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < history.size(); i++) {
+            JsonObject ch = history.getJsonObject(i);
+            out.add(ch.getInteger("displayOrder") + " | " + ch.getString("title") + " | "
+                    + ch.getString("employmentStatus"));
+        }
+        return out;
+    }
+
 }

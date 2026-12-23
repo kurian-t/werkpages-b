@@ -147,6 +147,16 @@ public class ManagerRepository {
                         'periodKnown', ch2.period_known,
                         'employmentStatus', ch2.employment_status,
                         /*
+                          THE ORDER SOMEBODY STATED (V141), where dates cannot give one.
+
+                          A merge brings together jobs that carry no dates, and the trajectory's
+                          fallback - no date means older - drew a just-approved job as the person's
+                          oldest position. The admin now places them when they merge, and this is
+                          that placement. NULL on every row nobody arranged, which is almost all of
+                          them, and the client falls back to dates exactly as before.
+                        */
+                        'displayOrder', ch2.display_order,
+                        /*
                           The employer's identity, so the tile can draw its logo.
 
                           It carried the company NAME and nothing else, so the career trajectory
@@ -162,7 +172,14 @@ public class ManagerRepository {
                         'companyDomain', cc.domain,
                         'companyBrandfetchIconUrl', cc.brandfetch_icon_url,
                         'companyLogoUrl', cc.logo_url
-                    ) ORDER BY ch2.start_date DESC NULLS LAST) AS career_history
+                      /*
+                        A STATED ORDER FIRST, and this aggregate's own direction is newest-first,
+                        so display_order - which ascends oldest-first, like compareCareerStages -
+                        is read DESC here. The client sorts again for display; ordering here keeps
+                        the payload's own sequence meaningful for anything that reads it as given.
+                      */
+                    ) ORDER BY ch2.display_order DESC NULLS LAST,
+                               ch2.start_date DESC NULLS LAST) AS career_history
                 FROM career_history ch2
                 LEFT JOIN companies cc ON cc.id = ch2.company_id
                 /*
@@ -2756,7 +2773,11 @@ public class ManagerRepository {
      */
     public Future<Optional<Row>> findLiveHolderOfSlug(String slug) {
         return db.preparedQuery("""
-                SELECT m.id, m.name, m.company, m.slug, m.approval_status,
+                -- m.title so the conflict dialog can name the ROLE this person is published
+                -- under, not only their employer. An admin deciding whether a submission is the
+                -- same person who changed jobs is comparing the two roles, and one of them was
+                -- missing from the only screen that asks the question.
+                SELECT m.id, m.name, m.company, m.title, m.slug, m.approval_status,
                        m.reviews_count, m.overall_rating
                   FROM managers m
                  WHERE m.slug = $1

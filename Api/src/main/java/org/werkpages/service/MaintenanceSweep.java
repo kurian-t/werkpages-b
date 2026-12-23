@@ -438,6 +438,30 @@ public class MaintenanceSweep {
     private AnalyticsReadinessService analyticsReadiness;
 
     /**
+     * Wires in the nightly job-title classification pass. Optional, like the rest.
+     *
+     * <p>Null means the pass does not run, which is exactly the state production was in.
+     */
+    public MaintenanceSweep withRoleClassification(RoleService service) {
+        this.roles = service;
+        return this;
+    }
+
+    /** Optional, set after construction, for the same reason as the others. */
+    private RoleService roles;
+
+    /**
+     * How many 500-title batches one nightly pass will work through.
+     *
+     * <p>Bounded so a first run against a long-neglected corpus is a predictable amount of work
+     * rather than an open loop, and large enough that the backlog clears in one night instead of
+     * at 500 a day. The pass stops early the moment a batch comes back empty, which in the steady
+     * state is the first batch.
+     */
+    private static final int ROLE_CLASSIFY_MAX_BATCHES =
+        Integer.parseInt(Fields.env("ROLE_CLASSIFY_MAX_BATCHES", "40"));
+
+    /**
      * One day's Analytics Readiness snapshot.
      *
      * <p>On the daily sweep rather than its own timer, for the reason every other step here is:
@@ -467,6 +491,60 @@ public class MaintenanceSweep {
                 "\u26a0 Analytics readiness snapshot failed: " + err.getMessage()))
             .otherwiseEmpty()
             .mapEmpty();
+    }
+
+    /**
+     * Classifies every job title nothing has classified yet, into a family and a seniority.
+     *
+     * <h2>Why this step exists</h2>
+     *
+     * <p>{@code role_aliases} had exactly one automated writer, {@code POST
+     * /api/admin/roles/classify}, and <b>nothing called it</b>: no button in either product's
+     * admin panel, no timer here, no step in this sweep. So the table stayed empty, every rating's
+     * family and seniority joined to nothing, and the readiness dashboard reported job family and
+     * seniority coverage as 0% - which was accurate. Company industry, by contrast, is classified
+     * when a company is created, which is why that figure was never zero.
+     *
+     * <p>A dashboard figure that reads zero because a job never ran is worse than a missing
+     * figure: it says the corpus cannot support a product line, and the corpus was never asked.
+     *
+     * <h2>Free, so it can drain rather than trickle</h2>
+     *
+     * <p>{@code RoleClassifier} is rules over a string. No model is called and nothing is metered,
+     * so the only cost is one upsert per distinct title, and there is no reason to spread a
+     * backlog over weeks at 500 a night. It drains in bounded batches instead and stops on the
+     * first empty one.
+     *
+     * <p>Idempotent: a classified title is never in the work list again, and a title a human
+     * corrected is out of reach of this pass entirely.
+     */
+    private Future<Void> classifyPendingRoles() {
+        if (roles == null) return Future.succeededFuture();
+        return drainRoleClassification(ROLE_CLASSIFY_MAX_BATCHES, 0)
+            .onSuccess(total -> {
+                if (total > 0) {
+                    System.out.println("\u2713 Classified " + total + " job title(s) into a role "
+                        + "family and seniority");
+                }
+            })
+            .onFailure(err -> System.err.println(
+                "\u26a0 Job title classification failed: " + err.getMessage()))
+            .otherwise(0)
+            .mapEmpty();
+    }
+
+    /** One batch, then the next, until a batch is empty or the allowance runs out. */
+    private Future<Integer> drainRoleClassification(int batchesLeft, int done) {
+        if (batchesLeft <= 0) {
+            System.err.println("\u26a0 Job title classification stopped at its batch limit with "
+                + done + " classified; unclassified titles remain for the next run");
+            return Future.succeededFuture(done);
+        }
+        return roles.classifyPending().compose(result -> {
+            int classified = result.getInteger("classified", 0);
+            if (classified == 0) return Future.succeededFuture(done);
+            return drainRoleClassification(batchesLeft - 1, done + classified);
+        });
     }
 
     /** Wires in the interview restore. Chainable, like {@code withCompanyReviews}. */
@@ -559,6 +637,12 @@ public class MaintenanceSweep {
                   figure honest, and this records a business measurement. Wired only in WerkPages.
                 */
                 captureAnalyticsSnapshot(),
+                /*
+                  JOB TITLE CLASSIFICATION. Unmetered rules over strings, and the reason the
+                  readiness dashboard read 0% for job family and seniority: nothing had ever run
+                  the pass. See classifyPendingRoles.
+                */
+                classifyPendingRoles(),
                 resolveBrands()))
             .mapEmpty();
     }

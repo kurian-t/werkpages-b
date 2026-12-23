@@ -4424,6 +4424,9 @@ public class ManagerService {
                       dates that distinguish them, travel with the tile.
                     */
                     .put("careerPeriods",     entryPeriods)
+                    /* The order an admin stated for this tile (V141), or null where nobody has.
+                       The client orders by it first and falls back to the dates. */
+                    .put("displayOrder",      row.getInteger("display_order"))
                     .put("logoUrl",           row.getString("logo_url")));
             }
             return new JsonObject()

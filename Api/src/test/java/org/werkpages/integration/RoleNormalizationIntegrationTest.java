@@ -96,6 +96,178 @@ class RoleNormalizationIntegrationTest {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
+    // What the classification pass is even offered
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * THE WORK LIST, and the bug that made analytics report 0% job family coverage.
+     *
+     * <p><b>What somebody saw.</b> The Analytics Readiness dashboard said job family and seniority
+     * coverage were 0%, while industry coverage read normally.
+     *
+     * <p><b>What was really happening.</b> Two separate things, and this class covers the second.
+     * Nothing ever ran the classification pass, so the table was empty (see
+     * {@code MaintenanceSweepIntegrationTest}). And the work list it would have run over asked only
+     * which titles MANAGERS currently hold, while analytics groups a rating by the title the
+     * RATING was about.
+     *
+     * <p><b>Why that caused it.</b> A job somebody has since left, or a job a contributor named
+     * that no live manager holds today, was never on the list, so no pass ever looked at it, so
+     * its family stayed null however many times the pass ran. The gap was permanent rather than a
+     * backlog.
+     *
+     * <p>These tests pin the three sources. Before the fix every one of them failed by returning
+     * an empty list.
+     */
+    @Nested
+    class TheUnclassifiedWorkList {
+
+        @Test
+        void offersATitleOnlyARatingMentions() throws Exception {
+            long company = givenCompany("Acme");
+            long boss    = givenManager("Ada", company, "Engineering Manager");
+            // Classify what the manager holds, so only the rating's own title is left.
+            await(roleAliasRepo.upsertManual("engineering manager", "engineering", "manager"));
+            givenRating(boss, company, givenUser("a@x.test"), "Head Of Logistics");
+
+            assertTrue(await(roleAliasRepo.findUnclassifiedTitles(50))
+                           .contains("head of logistics"),
+                "a rating names the job it was ABOUT, and that is the title analytics groups it "
+                + "by. Reading only managers.title_normalized meant this one could never be "
+                + "classified, so its family was null forever rather than until the next pass");
+        }
+
+        @Test
+        void offersATitleOnlyACareerHistoryRowMentions() throws Exception {
+            long company = givenCompany("Acme");
+            long boss    = givenManager("Ada", company, "Engineering Manager");
+            await(roleAliasRepo.upsertManual("engineering manager", "engineering", "manager"));
+            givenCareerRow(boss, company, "Regional Director", "accepted");
+
+            assertTrue(await(roleAliasRepo.findUnclassifiedTitles(50))
+                           .contains("regional director"),
+                "a claimed or past employment outlives the manager moving on, and a rating "
+                + "attributed to a claim resolves to it");
+        }
+
+        @Test
+        void stillOffersWhatAManagerHolds() throws Exception {
+            long company = givenCompany("Acme");
+            givenManager("Ada", company, "Support Lead");
+
+            assertTrue(await(roleAliasRepo.findUnclassifiedTitles(50)).contains("support lead"),
+                "widening the list must not have dropped the source it already had");
+        }
+
+        @Test
+        void doesNotOfferAPlatformExamplesInventedTitle() throws Exception {
+            long company = givenCompany("Acme");
+            long boss    = givenManager("Ada", company, "Engineering Manager");
+            await(roleAliasRepo.upsertManual("engineering manager", "engineering", "manager"));
+            givenExampleRating(boss, company, "Imaginary Chief Of Nothing");
+
+            assertFalse(await(roleAliasRepo.findUnclassifiedTitles(50))
+                            .contains("imaginary chief of nothing"),
+                "a platform example is a demonstration tile. Classifying its title would record "
+                + "a job nobody holds as part of the vocabulary real people type");
+        }
+
+        @Test
+        void doesNotOfferADiscoveryFallbackTitle() throws Exception {
+            long company = givenCompany("Acme");
+            givenFallbackTitledManager("Ada", company);
+
+            assertFalse(await(roleAliasRepo.findUnclassifiedTitles(50)).contains("manager"),
+                "managers.title is NOT NULL, so a profile found with no title stated stores the "
+                + "word Manager and flags it. Classifying that would record a placeholder as part "
+                + "of the vocabulary real people type");
+        }
+
+        @Test
+        void doesNotOfferATitleThatIsAlreadyClassified() throws Exception {
+            long company = givenCompany("Acme");
+            long boss    = givenManager("Ada", company, "Engineering Manager");
+            givenRating(boss, company, givenUser("b@x.test"), "Head Of Logistics");
+            await(roleAliasRepo.upsertManual("head of logistics", "operations", "director"));
+            await(roleAliasRepo.upsertManual("engineering manager", "engineering", "manager"));
+
+            assertTrue(await(roleAliasRepo.findUnclassifiedTitles(50)).isEmpty(),
+                "the pass must not re-examine the same string on every run");
+        }
+    }
+
+    // ── fixtures for the work list ────────────────────────────────────────────
+
+    private long givenCompany(String name) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO companies (name, status) VALUES ($1, 'approved') RETURNING id")
+            .execute(Tuple.of(name)))
+            .iterator().next().getLong("id");
+    }
+
+    private long givenManager(String name, long companyId, String title) throws Exception {
+        return await(pool.preparedQuery("""
+                INSERT INTO managers (name, company, company_id, title, status, approval_status, slug)
+                VALUES ($1, 'X', $2, $3, 'active', 'approved', $4) RETURNING id
+                """)
+            .execute(Tuple.of(name, companyId, title,
+                              name.toLowerCase().replace(' ', '-') + "-" + UUID.randomUUID())))
+            .iterator().next().getLong("id");
+    }
+
+    private UUID givenUser(String email) throws Exception {
+        return await(pool.preparedQuery(
+                "INSERT INTO users (auth0_id, email, username) VALUES ($1, $2, $3) RETURNING id")
+            .execute(Tuple.of("auth0|" + email, email, email.split("@")[0])))
+            .iterator().next().getUUID("id");
+    }
+
+    private void givenRating(long managerId, long companyId, UUID userId, String title)
+            throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO reviews (manager_id, user_id, author, overall_rating, manager_company,
+                                     manager_title, role_basis, attribution_basis, disposition,
+                                     attributed_company_id, communication_style, live_since,
+                                     gate_eligible)
+                VALUES ($1, $2, $4, 4.0, 'X', $5, 'legacy', 'submitted', 'live',
+                        $3, 4.0, now(), TRUE)
+                """).execute(Tuple.of(managerId, userId, companyId,
+                                      "author-" + UUID.randomUUID(), title)));
+    }
+
+    /** Weighted, authorless, origin platform_example: a demonstration tile, not feedback. */
+    private void givenExampleRating(long managerId, long companyId, String title) throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO reviews (manager_id, user_id, author, overall_rating, manager_company,
+                                     manager_title, role_basis, attribution_basis, disposition,
+                                     attributed_company_id, weight, live_since)
+                VALUES ($1, NULL, $3, 4.2, 'X', $4, 'legacy', 'submitted', 'live',
+                        $2, TRUE, now())
+                """).execute(Tuple.of(managerId, companyId,
+                                      "author-" + UUID.randomUUID(), title)));
+    }
+
+    private void givenCareerRow(long managerId, long companyId, String title, String state)
+            throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO career_history (manager_id, company_id, company, title, state,
+                                            period_known)
+                VALUES ($1, $2, 'X', $3, $4, FALSE)
+                """).execute(Tuple.of(managerId, companyId, title, state)));
+    }
+
+    /** A profile the discovery pipeline found with no title stated at all. */
+    private void givenFallbackTitledManager(String name, long companyId) throws Exception {
+        await(pool.preparedQuery("""
+                INSERT INTO managers (name, company, company_id, title, title_is_fallback,
+                                      status, approval_status, slug)
+                VALUES ($1, 'X', $2, 'Manager', TRUE, 'active', 'approved', $3)
+                """)
+            .execute(Tuple.of(name, companyId,
+                              name.toLowerCase().replace(' ', '-') + "-" + UUID.randomUUID())));
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
     // The normalizing function
     // ══════════════════════════════════════════════════════════════════════════
 

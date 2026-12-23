@@ -163,7 +163,26 @@ public final class AnalyticsReadinessService {
      * contributors is not a better commercial prospect than a smaller one with forty.
      */
     public Future<JsonObject> dimension(Dimension dim, int limit, int offset) {
-        return Future.all(repo.cohorts(dim), repo.criteria(), repo.productLines(),
+        return dimension(dim, limit, offset, null);
+    }
+
+    /**
+     * The same cohorts narrowed to one cohort of another kind, so two dimensions read together.
+     *
+     * <p>"Retail, in Canada" is this: group by country, narrow to industry retail. The narrowing
+     * is a predicate on the population the cohort query already measures, so the ratings, the
+     * contributor range, the coverage figures and every criterion verdict come out of the same
+     * expressions as the unnarrowed view. See {@code AnalyticsReadinessRepository.Filter}.
+     *
+     * <p><b>The privacy verdict is NOT narrowed, deliberately.</b> A human recorded it against the
+     * cohort itself, and an intersection is not that cohort: "Canada is safe to sell" is not a
+     * statement about retail in Canada. The row still shows the verdict standing on the cohort,
+     * because an admin reading an intersection needs to know the whole cohort was judged, but
+     * nothing here invents a verdict for a population nobody assessed.
+     */
+    public Future<JsonObject> dimension(Dimension dim, int limit, int offset,
+                                        AnalyticsReadinessRepository.Filter filter) {
+        return Future.all(repo.cohorts(dim, 0, filter), repo.criteria(), repo.productLines(),
                           repo.privacyStatuses(), repo.settings())
             .map(cf -> {
                 List<Row> cohorts  = cf.resultAt(0);
@@ -190,6 +209,12 @@ public final class AnalyticsReadinessService {
                     .put("limit",       limit)
                     .put("offset",      offset)
                     .put("productLines", new JsonArray(applicable))
+                    // Echoed so the dashboard can say what it is showing rather than infer it from
+                    // what it asked for, which is how a stale filter goes unnoticed.
+                    .put("filter", filter == null ? null : new JsonObject()
+                        .put("dimension", filter.dimension().key)
+                        .put("label",     filter.dimension().label)
+                        .put("key",       filter.key()))
                     .put("cohorts",     out);
             });
     }
@@ -214,6 +239,13 @@ public final class AnalyticsReadinessService {
 
         JsonObject json = new JsonObject()
             .put("key",   key)
+            /*
+              The name to SHOW. For every dimension but company it is the key itself; for a company
+              it is the employer's name, because the key has to be the row id (see Dimension) and a
+              column of row ids is unreadable. Falls back to the key when a company row has since
+              gone, so the row still identifies itself rather than going blank.
+            */
+            .put("label", label(row, key))
             .put("eligibleRatings",   ratings)
             .put("contributors",      contributorRange(row))
             .put("ratedManagers",     nz(row.getLong("rated_managers")))
@@ -321,6 +353,13 @@ public final class AnalyticsReadinessService {
                          : met > notMet                                 ? "developing"
                                                                         : "insufficient")
             .put("criteria", results);
+    }
+
+    /** The cohort's display name, or its key when the server has no better name for it. */
+    private static String label(Row row, String key) {
+        String name = row.getColumnIndex("dimension_label") < 0
+            ? null : row.getString("dimension_label");
+        return name == null || name.isBlank() ? key : name;
     }
 
     /** A criterion's measured value, the count behind it, and why it may be unanswerable. */

@@ -171,3 +171,4 @@ V137__repair_misspelled_job_titles.sql  1112317482
 V138__job_title_aliases.sql  -1542326477
 V139__title_alias_budget_workstream.sql  549014324
 V140__analytics_readiness.sql  1793928655
+V141__career_history_display_order.sql  120891424

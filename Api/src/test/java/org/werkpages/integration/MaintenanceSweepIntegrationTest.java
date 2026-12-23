@@ -17,7 +17,9 @@ import org.werkpages.repository.ConfidenceRepository;
 import org.werkpages.repository.ManagerRepository;
 import org.werkpages.repository.ProofChallengeRepository;
 import org.werkpages.repository.ReviewRepository;
+import org.werkpages.repository.RoleAliasRepository;
 import org.werkpages.service.MaintenanceSweep;
+import org.werkpages.service.RoleService;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -317,6 +319,77 @@ class MaintenanceSweepIntegrationTest {
 
         assertEquals(1L, await(countPlaceholders(managerId)),
             "a platform example past the old 14-day date is still a demonstration, not litter");
+    }
+
+    /**
+     * THE SWEEP NOW CLASSIFIES JOB TITLES, and the reason it has to.
+     *
+     * <p><b>What somebody saw.</b> The Analytics Readiness dashboard reported job family and
+     * seniority coverage as 0% for every cohort, while industry coverage read normally.
+     *
+     * <p><b>What was really happening.</b> {@code role_aliases} was empty. Its only automated
+     * writer is the classification pass behind {@code POST /api/admin/roles/classify}, and nothing
+     * called it: no button in either product's admin panel, no timer, no step in this sweep.
+     * Company industry, by contrast, is classified when a company is created, which is why that
+     * one figure was never zero.
+     *
+     * <p><b>Why that caused it.</b> Every rating joins to {@code role_aliases} for its family and
+     * seniority. An empty table means the join matches nothing, so the family is null on every row,
+     * so the coverage figure is a truthful 0% about a question nobody ever asked the data.
+     *
+     * <p><b>What the fix does.</b> The nightly sweep runs the pass. It is rules over a string, so
+     * nothing is metered and it can drain a backlog rather than trickle through it.
+     *
+     * <p>This asserts the wiring, not the rules: that a title which existed before the sweep ran
+     * has a family afterwards. Before the fix it failed with no row at all.
+     */
+    @Test
+    void runOnce_classifiesJobTitlesThatNothingHadClassified() throws Exception {
+        long companyId = await(pool.preparedQuery(
+                "INSERT INTO companies(name,status,slug) VALUES ('TitleCo','ghost','titleco') RETURNING id")
+            .execute().map(rs -> rs.iterator().next().getLong("id")));
+        await(pool.preparedQuery(
+                "INSERT INTO managers(name,company,company_id,title,status,approval_status,slug) "
+              + "VALUES ('Classify Me','TitleCo',$1,'Senior Engineering Manager','active',"
+              + "'approved','classify-me')")
+            .execute(Tuple.of(companyId)).mapEmpty());
+        await(pool.query("DELETE FROM role_aliases").execute());
+
+        MaintenanceSweep classifying = new MaintenanceSweep(
+                new ReviewRepository(pool), new ManagerRepository(pool), new CompanyRepository(pool),
+                new ProofChallengeRepository(pool), new ConfidenceRepository(pool))
+            .withRoleClassification(new RoleService(new RoleAliasRepository(pool)));
+
+        await(classifying.runOnce());
+
+        var row = await(pool.preparedQuery(
+                "SELECT role_family, seniority FROM role_aliases WHERE title_normalized = $1")
+            .execute(Tuple.of("senior engineering manager")));
+        assertTrue(row.iterator().hasNext(),
+            "nothing ran the classification pass, so role_aliases stayed empty and analytics "
+            + "reported 0% job family coverage about a question never asked");
+        assertEquals("engineering", row.iterator().next().getString("role_family"));
+    }
+
+    /** The step is optional, like the rest: an unwired sweep must still run its other steps. */
+    @Test
+    void runOnce_withoutRoleClassificationStillSweeps() throws Exception {
+        await(pool.query("DELETE FROM role_aliases").execute());
+        long companyId = await(pool.preparedQuery(
+                "INSERT INTO companies(name,status,slug) VALUES ('NoClassify','ghost','noclassify') RETURNING id")
+            .execute().map(rs -> rs.iterator().next().getLong("id")));
+        await(pool.preparedQuery(
+                "INSERT INTO managers(name,company,company_id,title,status,approval_status,slug) "
+              + "VALUES ('Untouched','NoClassify',$1,'Senior Engineering Manager','active',"
+              + "'approved','untouched')")
+            .execute(Tuple.of(companyId)).mapEmpty());
+
+        await(sweep.runOnce());
+
+        long aliases = await(pool.preparedQuery("SELECT count(*) AS c FROM role_aliases")
+                .execute().map(rs -> rs.iterator().next().getLong("c")));
+        assertEquals(0L, aliases,
+            "null means the step does not run, the same contract every other optional step has");
     }
 
     private Future<Long> countPlaceholders(long managerId) {
